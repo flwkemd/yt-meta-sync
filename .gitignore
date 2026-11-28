@@ -1,0 +1,9 @@
+.secrets/
+.env
+.env.*
+.ep03-state/
+__pycache__/
+*.pyc
+.DS_Store
+*client_secret*.json
+*token*.json
