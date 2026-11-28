@@ -88,6 +88,7 @@ jobs:
           EP03_VIDEO_ID: ${{ vars.EP03_VIDEO_ID }}
           YT_DAILY_QUOTA_LIMIT: ${{ vars.YT_DAILY_QUOTA_LIMIT || '9000' }}
           EP03_TITLE_TEMPLATE: ${{ vars.EP03_TITLE_TEMPLATE }}
+          EP03_THUMB_CONSERVE_THRESHOLD: ${{ vars.EP03_THUMB_CONSERVE_THRESHOLD || '4000' }}
           EP03_QUOTA_STATE_PATH: ${{ github.workspace }}/.ep03-state/quota_state.json
           EVENT_NAME: ${{ github.event_name }}
           INPUT_MODE: ${{ inputs.mode }}

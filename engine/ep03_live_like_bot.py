@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-yt-meta-sync Ep 3 — 실시간 좋아요 수 제목 + 다크 시네마 썸네일 자동 업데이터.
+yt-meta-sync Ep 3 — 실시간 좋아요 수 제목 + v3-B Raw 2026 Shorts Heart UI 썸네일 자동 업데이터.
 
 계정 범위: owner-account 전용 (engine/yt_auth.py 재사용)
 
@@ -23,6 +23,9 @@ yt-meta-sync Ep 3 — 실시간 좋아요 수 제목 + 다크 시네마 썸네�
   - videos.list 1 / videos.update 50 / thumbnails.set 50 units
   - 일일 누적 사용량을 상태 파일(runs/ep03/quota_state.json)에 PT 날짜 기준으로 기록하고
     units_used + 예정 units 가 한도(YT_DAILY_QUOTA_LIMIT, 기본 9,000, 하드 상한 10,000)를 넘으면 호출하지 않는다.
+  - 바이럴 쿼터 절약: 오늘 사용량 > EP03_THUMB_CONSERVE_THRESHOLD(기본 4,000) 이고 직전 썸네일 대비
+    좋아요 변화폭 < 5 이면 thumbnails.set 을 생략하고 제목만 갱신한다 (dry-run 에도 동일 적용).
+  - HTTP 403 quotaExceeded 감지 시 오늘 사용량을 10,000 으로 마킹하고 quota_blocked 로 중단한다.
 
 보안:
   - 토큰/시크릿 값, HttpError 응답 본문, 예외 페이로드는 어디에도 출력하지 않는다 (HTTP 상태 코드만 출력).
@@ -45,7 +48,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 try:
   import fcntl  # POSIX 전용 (macOS / Linux)
@@ -71,6 +74,11 @@ COST_THUMBNAILS_SET = 50
 HARD_MAX_DAILY_QUOTA = 10000
 DEFAULT_DAILY_QUOTA_LIMIT = 9000
 
+# 바이럴 쿼터 절약 가드: 오늘 사용량이 임계값을 넘으면 직전 썸네일 대비 변화폭이 작을 때 썸네일을 생략
+DEFAULT_THUMB_CONSERVE_THRESHOLD = 4000
+THUMB_CONSERVE_MIN_DELTA = 5
+QUOTA_EXCEEDED_REASONS = frozenset({"quotaExceeded", "dailyLimitExceeded"})
+
 LOCK_PATH = Path(tempfile.gettempdir()) / "yt_meta_sync.lock"
 DEFAULT_QUOTA_STATE_REL = "runs/ep03/quota_state.json"
 QUOTA_TIMEZONE = "America/Los_Angeles"  # YouTube 쿼터는 태평양 시간 자정에 초기화
@@ -80,42 +88,92 @@ VIDEO_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{11}$")
 # 제목에 넣으면 안 되는 제어 문자 (개행 포함)
 CONTROL_CHARS_PATTERN = re.compile(r"[\x00-\x1f\x7f-\x9f  ]")
 
-# --- 썸네일 사양 ---
+# --- 썸네일 사양 (v3-B Raw 2026 Shorts Heart UI) ---
 CANVAS_SIZE = (1080, 1920)
 JPEG_MAX_BYTES = 1_500_000
 JPEG_QUALITY_STEPS = (92, 88, 84, 80, 76, 72)  # 92 → 88 → 84 → 80 (76/72 는 최후 안전망)
 
-SAFE_TOP = 340
-SAFE_BOTTOM = 1460
-SAFE_MARGIN_X = 90
-HERO_MAX_WIDTH = 860
-HERO_START_SIZE = 280
-HERO_MIN_SIZE = 64
-HERO_SIZE_STEP = 4
-
-COLOR_EDGE = (0x08, 0x08, 0x0A)       # 옵시디언 외곽
-COLOR_CORE = (0x16, 0x04, 0x06)       # 다크 크림슨-차콜 코어 글로우
-COLOR_LETTERBOX = (0x00, 0x00, 0x00)
-COLOR_HAIRLINE = (0x1E, 0x1E, 0x22)
-COLOR_BRACKET = (0x8A, 0x12, 0x1B)
-COLOR_BRACKET_DIM = (0x6B, 0x0F, 0x16)
-COLOR_OFFWHITE = (0xEA, 0xEC, 0xEF)
+COLOR_BG = (0x0E, 0x0E, 0x0F)              # YouTube 다크 모드 기본 배경
+COLOR_BG_GLOW = (0x17, 0x17, 0x19)         # 중앙 앰비언트 글로우
+COLOR_LIKE_BUTTON = (0x2A, 0x2A, 0x2C)     # 좋아요 원형 버튼
 COLOR_WHITE = (0xFF, 0xFF, 0xFF)
-COLOR_CRIMSON = (0xE5, 0x09, 0x14)    # Blood Crimson
-COLOR_HERO_SHADOW = (0x4A, 0x07, 0x0C)
+COLOR_COMMENT_BUTTON = (0x18, 0x18, 0x1A)  # 흐린 댓글 원형 버튼
+COLOR_COMMENT_ICON = (0x46, 0x46, 0x48)    # 흐린 말풍선 아이콘
+COLOR_COMMENT_LABEL = (0x6C, 0x6C, 0x70)   # 흐린 '댓글' 라벨
+COLOR_MARKER = (0xE0, 0x10, 0x18)          # 손그림 빨간 마커
 
-LETTERBOX_HEIGHT = 150
-HERO_SHADOW_OFFSET = 8
-GRAIN_SEED = 20260303  # 결정적 그레인 (같은 입력 → 같은 출력)
+# 배경 글로우 / 노이즈
+GLOW_CENTER = (540, 920)
+GLOW_RADIUS = (660, 1000)  # 1x 픽셀 기준 타원 반경 (가장자리에서 #0E0E0F 로 자연스럽게 소멸)
+GLOW_LOW_RES = (135, 240)
+NOISE_AMPLITUDE = 3        # ±3 단색 그레인
+NOISE_PATCH = (270, 480)
+GRAIN_SEED = 20260303      # 결정적 그레인 (같은 입력 → 같은 출력)
 
-SERIF_VF = "NotoSerifKR-VF.ttf"
-SERIF_FALLBACK = "NanumMyeongjo-Bold.ttf"
-DISPLAY_FONT = "Pretendard-Black.otf"
+# 좋아요 버튼 + 하트 (4x 슈퍼샘플)
+SUPERSAMPLE = 4
+LIKE_BUTTON_CENTER = (540, 855)
+LIKE_BUTTON_RADIUS = 165
+HEART_WIDTH = 142.0         # 24×24 Material 하트(가로 20 단위) → 7.1 배율, 세로 ≈130px
+HEART_CENTER = (540.0, 859.0)  # 잉크 영역(x≈469..611, y≈794..924) 중심
+HEART_SAMPLES_PER_CURVE = 48
+
+# 좋아요 수 숫자
+COUNT_CENTER = (540, 1102)
+COUNT_MAX_WIDTH = 420
+COUNT_MIN_SIZE = 56
+COUNT_SIZE_STEP = 4
+
+# 흐린 댓글 버튼 (싫어요 버튼 없음)
+COMMENT_BUTTON_CENTER = (540, 1545)
+COMMENT_BUTTON_RADIUS = 145
+COMMENT_BUBBLE_SIZE = (134, 112)
+COMMENT_BUBBLE_TAIL = 24
+COMMENT_LABEL_TEXT = "댓글"
+COMMENT_LABEL_SIZE = 56
+COMMENT_LABEL_TOP = 1716
+
+# 손그림 빨간 마커 원 + 화살표 (2x 슈퍼샘플)
+MARKER_SUPERSAMPLE = 2
+MARKER_CENTER = (540.0, 946.0)
+MARKER_RADII = (290.0, 326.0)
+MARKER_START_DEG = -14.0    # 오른쪽 약간 위에서 시작
+MARKER_SWEEP_DEG = 375.0    # 15° 겹쳐 그리는 자연스러운 오버드로
+MARKER_TILT_DEG = -3.0
+MARKER_STROKE_RANGE = (18.0, 22.0)
+ARROW_TAIL = (195.0, 1408.0)
+ARROW_TIP = (368.0, 1246.0)
+ARROW_WINGS = ((294.0, 1255.0), (358.0, 1320.0))
+ARROW_STROKE = 18.0
+ARROW_BOW = 10.0            # 화살대 곡률 (수직 오프셋 px)
+
+FONT_BOLD = "Pretendard-Bold.otf"
+FONT_BLACK = "Pretendard-Black.otf"
+FONT_MEDIUM = "Pretendard-Medium.otf"
+
+Point = Tuple[float, float]
+
+# Material / YouTube 하트 SVG 경로 (24×24 viewBox)
+# M 12 21.35 L 10.55 20.03 C 5.4 15.36 2 12.28 2 8.5 ... L 12 21.35 Z
+HEART_PATH_START: Point = (12.0, 21.35)
+HEART_PATH_SEGMENTS: Tuple[Tuple[Point, ...], ...] = (
+  ((10.55, 20.03),),
+  ((5.4, 15.36), (2.0, 12.28), (2.0, 8.5)),
+  ((2.0, 5.42), (4.42, 3.0), (7.5, 3.0)),
+  ((9.24, 3.0), (10.91, 3.81), (12.0, 5.09)),
+  ((13.09, 3.81), (14.76, 3.0), (16.5, 3.0)),
+  ((19.58, 3.0), (22.0, 5.42), (22.0, 8.5)),
+  ((22.0, 12.28), (18.6, 15.36), (13.45, 20.04)),
+  ((12.0, 21.35),),
+)
+HEART_VIEWBOX_BOUNDS = (2.0, 3.0, 22.0, 21.35)  # (x0, y0, x1, y1)
 
 try:
   _BICUBIC = Image.Resampling.BICUBIC  # Pillow >= 9.1
+  _LANCZOS = Image.Resampling.LANCZOS
 except AttributeError:  # pragma: no cover
   _BICUBIC = Image.BICUBIC  # type: ignore[attr-defined]
+  _LANCZOS = Image.LANCZOS  # type: ignore[attr-defined]
 
 
 # ---------------------------------------------------------------------------
@@ -123,31 +181,20 @@ except AttributeError:  # pragma: no cover
 # ---------------------------------------------------------------------------
 
 
-def _font_path(name: str) -> Path:
-  path = FONT_DIR / name
-  if not path.is_file():
-    raise FileNotFoundError(f"폰트 파일이 없습니다: {path}")
-  return path
-
-
-@lru_cache(maxsize=64)
-def load_serif_font(size: int, weight: int) -> ImageFont.FreeTypeFont:
-  """NotoSerifKR-VF 를 지정 굵기로 로드한다.
-
-  Pillow 는 이 가변 폰트를 기본 200(ExtraLight)으로 렌더링하므로 반드시 wght 축을 명시한다.
-  가변 폰트 미지원(FreeType 빌드) 등으로 실패하면 NanumMyeongjo-Bold 로 대체한다.
-  """
-  try:
-    font = ImageFont.truetype(str(_font_path(SERIF_VF)), size)
-    font.set_variation_by_axes([weight])
-    return font
-  except (AttributeError, OSError, ValueError):
-    return ImageFont.truetype(str(_font_path(SERIF_FALLBACK)), size)
+_FONT_FALLBACKS: Dict[str, Tuple[str, ...]] = {
+  FONT_BOLD: (FONT_BOLD, FONT_BLACK),
+  FONT_MEDIUM: (FONT_MEDIUM, FONT_BOLD, FONT_BLACK),
+}
 
 
 @lru_cache(maxsize=128)
-def load_display_font(size: int) -> ImageFont.FreeTypeFont:
-  return ImageFont.truetype(str(_font_path(DISPLAY_FONT)), size)
+def load_pretendard_font(size: int, preferred: str = FONT_BOLD) -> ImageFont.FreeTypeFont:
+  """Pretendard 폰트를 로드한다. 파일이 없으면 지정된 대체 굵기 순서로 시도한다."""
+  for name in _FONT_FALLBACKS.get(preferred, (preferred, FONT_BLACK)):
+    path = FONT_DIR / name
+    if path.is_file():
+      return ImageFont.truetype(str(path), size)
+  raise FileNotFoundError(f"Pretendard 폰트 파일이 없습니다: {FONT_DIR / preferred}")
 
 
 def _text_box(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont) -> Tuple[int, int, int, int]:
@@ -169,19 +216,36 @@ def _draw_text_ink_at(
   draw.text((round(left - x0), round(top - y0)), text, font=font, fill=fill)
 
 
-def fit_hero_font(draw: ImageDraw.ImageDraw, text: str) -> ImageFont.FreeTypeFont:
-  """280px 부터 4px 씩 줄여 잉크 폭이 860px 이하가 되는 첫 크기를 찾는다 (최소 64px)."""
-  size = HERO_START_SIZE
+def count_tier_font_size(like_count: int) -> int:
+  """자릿수 티어별 기본 글자 크기 (1–3자리 162 / 4자리 138 / 5–6자리 116 / 7자리+ 94)."""
+  digits = len(str(int(like_count)))
+  if digits <= 3:
+    return 162
+  if digits == 4:
+    return 138
+  if digits <= 6:
+    return 116
+  return 94
+
+
+def fit_count_font(like_count: int) -> Tuple[ImageFont.FreeTypeFont, int]:
+  """티어 크기에서 시작해 잉크 폭이 420px 이하가 될 때까지 4px 씩 줄인다 (최소 56px).
+
+  숫자가 빨간 마커 원 안쪽을 절대 벗어나지 않도록 보장한다.
+  """
+  text = f"{like_count:,}"
+  scratch = ImageDraw.Draw(Image.new("L", (1, 1)))
+  size = count_tier_font_size(like_count)
   while True:
-    font = load_display_font(size)
-    _, _, width, _ = _text_box(draw, text, font)
-    if width <= HERO_MAX_WIDTH or size <= HERO_MIN_SIZE:
-      return font
-    size = max(HERO_MIN_SIZE, size - HERO_SIZE_STEP)
+    font = load_pretendard_font(size, FONT_BOLD)
+    _, _, width, _ = _text_box(scratch, text, font)
+    if width <= COUNT_MAX_WIDTH or size <= COUNT_MIN_SIZE:
+      return font, size
+    size = max(COUNT_MIN_SIZE, size - COUNT_SIZE_STEP)
 
 
 # ---------------------------------------------------------------------------
-# 배경 (비네트 + 35mm 그레인)
+# 배경 (앰비언트 글로우 + 스크린 노이즈)
 # ---------------------------------------------------------------------------
 
 
@@ -191,81 +255,247 @@ def _smoothstep(value: float) -> float:
 
 
 @lru_cache(maxsize=1)
-def _vignette_background() -> Image.Image:
-  """135×240 저해상도에서 타원형 비네트를 계산한 뒤 BICUBIC 으로 1080×1920 확대 (numpy 불필요)."""
-  low_w, low_h = 135, 240
-  center_x, center_y = 0.5, 0.47
-  radius_x, radius_y = 0.78, 0.50
+def _ambient_background() -> Image.Image:
+  """135×240 저해상도에서 중앙 앰비언트 글로우를 계산한 뒤 BICUBIC 으로 1080×1920 확대 (numpy 불필요)."""
+  low_w, low_h = GLOW_LOW_RES
+  scale_x = CANVAS_SIZE[0] / low_w
+  scale_y = CANVAS_SIZE[1] / low_h
   pixels = []
   for y in range(low_h):
-    ny = ((y + 0.5) / low_h - center_y) / radius_y
+    ny = ((y + 0.5) * scale_y - GLOW_CENTER[1]) / GLOW_RADIUS[1]
     for x in range(low_w):
-      nx = ((x + 0.5) / low_w - center_x) / radius_x
-      dist = math.sqrt(nx * nx + ny * ny)
-      glow = (1.0 - _smoothstep(dist)) ** 1.4
-      pixels.append(tuple(round(e + (c - e) * glow) for e, c in zip(COLOR_EDGE, COLOR_CORE)))
+      nx = ((x + 0.5) * scale_x - GLOW_CENTER[0]) / GLOW_RADIUS[0]
+      glow = (1.0 - _smoothstep(math.sqrt(nx * nx + ny * ny))) ** 1.6
+      pixels.append(tuple(round(e + (c - e) * glow) for e, c in zip(COLOR_BG, COLOR_BG_GLOW)))
   low = Image.new("RGB", (low_w, low_h))
   low.putdata(pixels)
   return low.resize(CANVAS_SIZE, _BICUBIC)
 
 
 @lru_cache(maxsize=1)
-def _grain_layers() -> Tuple[Image.Image, Image.Image]:
-  """결정적 단색 그레인 (밝게/어둡게 두 레이어). 평균이 0 이라 배경 톤을 들뜨게 하지 않는다."""
-  patch_w, patch_h = 270, 480
+def _screen_noise_layer() -> Image.Image:
+  """0..2A 범위의 결정적 단색 노이즈 (270×480 패치 4×4 타일링).
+
+  ImageChops.add(offset=-A) 로 합성하면 ±A 그레인이 되어 그라디언트 밴딩을 막는다.
+  """
+  patch_w, patch_h = NOISE_PATCH
+  span = NOISE_AMPLITUDE * 2 + 1
   rng = random.Random(GRAIN_SEED)
-  light = bytearray(patch_w * patch_h)
-  dark = bytearray(patch_w * patch_h)
-  for i in range(patch_w * patch_h):
-    noise = max(-12, min(12, int(round(rng.gauss(0.0, 4.5)))))
-    if noise > 0:
-      light[i] = noise
-    elif noise < 0:
-      dark[i] = -noise
-
-  def _tile(raw: bytearray) -> Image.Image:
-    # 2배 확대로 35mm 특유의 덩어리진 입자감 → 2×2 타일링으로 전체 캔버스 채움
-    patch = Image.frombytes("L", (patch_w, patch_h), bytes(raw)).resize((patch_w * 2, patch_h * 2), _BICUBIC)
-    full = Image.new("L", CANVAS_SIZE)
-    for ty in range(0, CANVAS_SIZE[1], patch.height):
-      for tx in range(0, CANVAS_SIZE[0], patch.width):
-        full.paste(patch, (tx, ty))
-    return Image.merge("RGB", (full, full, full))
-
-  return _tile(light), _tile(dark)
+  raw = rng.getrandbits(8 * patch_w * patch_h).to_bytes(patch_w * patch_h, "little")
+  table = bytes(i % span for i in range(256))
+  patch = Image.frombytes("L", (patch_w, patch_h), raw.translate(table))
+  full = Image.new("L", CANVAS_SIZE)
+  for ty in range(0, CANVAS_SIZE[1], patch_h):
+    for tx in range(0, CANVAS_SIZE[0], patch_w):
+      full.paste(patch, (tx, ty))
+  return Image.merge("RGB", (full, full, full))
 
 
-def _draw_frame(draw: ImageDraw.ImageDraw) -> None:
-  """시네마 레터박스 + 감시 카메라풍 0px 코너 브래킷."""
-  width, height = CANVAS_SIZE
-  # 상/하단 순흑 레터박스 + 1px 헤어라인
-  draw.rectangle((0, 0, width - 1, LETTERBOX_HEIGHT - 1), fill=COLOR_LETTERBOX)
-  draw.rectangle((0, height - LETTERBOX_HEIGHT, width - 1, height - 1), fill=COLOR_LETTERBOX)
-  draw.line((0, LETTERBOX_HEIGHT, width - 1, LETTERBOX_HEIGHT), fill=COLOR_HAIRLINE, width=1)
-  draw.line((0, height - LETTERBOX_HEIGHT - 1, width - 1, height - LETTERBOX_HEIGHT - 1), fill=COLOR_HAIRLINE, width=1)
+def _render_background() -> Image.Image:
+  return ImageChops.add(_ambient_background(), _screen_noise_layer(), scale=1.0, offset=-NOISE_AMPLITUDE)
 
-  # 세이프존을 감싸는 [  ] 브래킷 (바깥 진한 크림슨 + 안쪽 1px 어두운 크림슨 이중선)
-  left, right = SAFE_MARGIN_X, width - SAFE_MARGIN_X - 1
-  top, bottom = SAFE_TOP - 24, SAFE_BOTTOM + 24
-  arm, thick = 64, 5
-  for cx, cy, dx, dy in (
-    (left, top, 1, 1),
-    (right, top, -1, 1),
-    (left, bottom, 1, -1),
-    (right, bottom, -1, -1),
-  ):
-    # 가로 팔
-    x_end = cx + dx * (arm - 1)
-    y_end = cy + dy * (thick - 1)
-    draw.rectangle((min(cx, x_end), min(cy, y_end), max(cx, x_end), max(cy, y_end)), fill=COLOR_BRACKET)
-    # 세로 팔
-    x_end = cx + dx * (thick - 1)
-    y_end = cy + dy * (arm - 1)
-    draw.rectangle((min(cx, x_end), min(cy, y_end), max(cx, x_end), max(cy, y_end)), fill=COLOR_BRACKET)
-    # 안쪽 1px 보조선
-    ix, iy = cx + dx * (thick + 4), cy + dy * (thick + 4)
-    draw.line((ix, iy, ix + dx * (arm - thick - 18), iy), fill=COLOR_BRACKET_DIM, width=1)
-    draw.line((ix, iy, ix, iy + dy * (arm - thick - 18)), fill=COLOR_BRACKET_DIM, width=1)
+
+# ---------------------------------------------------------------------------
+# 벡터 도형 (4x 슈퍼샘플 타일)
+# ---------------------------------------------------------------------------
+
+
+def _cubic_bezier(p0: Point, p1: Point, p2: Point, p3: Point, samples: int) -> List[Point]:
+  """p0 를 제외한 samples 개의 3차 베지어 샘플 점."""
+  points: List[Point] = []
+  for i in range(1, samples + 1):
+    t = i / samples
+    u = 1.0 - t
+    x = u ** 3 * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t ** 3 * p3[0]
+    y = u ** 3 * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t ** 3 * p3[1]
+    points.append((x, y))
+  return points
+
+
+def heart_polygon(
+  center: Point = HEART_CENTER,
+  width: float = HEART_WIDTH,
+  samples_per_curve: int = HEART_SAMPLES_PER_CURVE,
+) -> List[Point]:
+  """Material 하트 SVG 경로를 조밀하게 샘플링해 1x 캔버스 좌표 다각형으로 반환한다 (균일 배율)."""
+  vx0, vy0, vx1, vy1 = HEART_VIEWBOX_BOUNDS
+  scale = width / (vx1 - vx0)
+  offset_x = center[0] - (vx0 + vx1) / 2 * scale
+  offset_y = center[1] - (vy0 + vy1) / 2 * scale
+
+  raw: List[Point] = [HEART_PATH_START]
+  current = HEART_PATH_START
+  for segment in HEART_PATH_SEGMENTS:
+    if len(segment) == 1:
+      raw.append(segment[0])
+    else:
+      raw.extend(_cubic_bezier(current, segment[0], segment[1], segment[2], samples_per_curve))
+    current = segment[-1]
+  if raw[-1] == raw[0]:
+    raw.pop()  # Z 로 닫히는 중복 시작점 제거
+  return [(offset_x + x * scale, offset_y + y * scale) for x, y in raw]
+
+
+def _paste_supersampled(
+  canvas: Image.Image,
+  origin: Tuple[int, int],
+  size: Tuple[int, int],
+  painter: Callable[[ImageDraw.ImageDraw, Callable[[float, float], Point]], None],
+) -> None:
+  """로컬 4x RGBA 타일에 그린 뒤 LANCZOS 로 축소해 캔버스에 알파 합성한다.
+
+  painter(draw, to_tile) — to_tile(x, y) 는 1x 캔버스 좌표를 4x 타일 좌표로 변환한다.
+  """
+  ss = SUPERSAMPLE
+  tile = Image.new("RGBA", (size[0] * ss, size[1] * ss), (0, 0, 0, 0))
+
+  def to_tile(x: float, y: float) -> Point:
+    return ((x - origin[0]) * ss, (y - origin[1]) * ss)
+
+  painter(ImageDraw.Draw(tile), to_tile)
+  small = tile.resize(size, _LANCZOS)  # Pillow 는 RGBA 리샘플 시 premultiplied 로 처리 (가장자리 헤일로 없음)
+  canvas.paste(small.convert("RGB"), origin, small)
+
+
+def _box(to_tile: Callable[[float, float], Point], x0: float, y0: float, x1: float, y1: float) -> Tuple[float, ...]:
+  """1x 좌표 사각형 [x0, x1) × [y0, y1) → 타일 좌표 (Pillow 의 끝 좌표 포함 규칙 보정)."""
+  a = to_tile(x0, y0)
+  b = to_tile(x1, y1)
+  return (a[0], a[1], b[0] - 1, b[1] - 1)
+
+
+def _draw_like_button(canvas: Image.Image) -> None:
+  """좋아요 원형 버튼(#2A2A2C) + 순백 Material 하트."""
+  cx, cy = LIKE_BUTTON_CENTER
+  r = LIKE_BUTTON_RADIUS
+  pad = 4
+  heart = heart_polygon()
+
+  def painter(draw: ImageDraw.ImageDraw, to_tile: Callable[[float, float], Point]) -> None:
+    draw.ellipse(_box(to_tile, cx - r, cy - r, cx + r, cy + r), fill=COLOR_LIKE_BUTTON + (255,))
+    draw.polygon([to_tile(x, y) for x, y in heart], fill=COLOR_WHITE + (255,))
+
+  _paste_supersampled(canvas, (cx - r - pad, cy - r - pad), (2 * (r + pad), 2 * (r + pad)), painter)
+
+
+def _draw_comment_button(canvas: Image.Image) -> None:
+  """흐린 댓글 원형 버튼 + 오른쪽 아래 꼬리 말풍선 + 텍스트 두 줄 컷아웃."""
+  cx, cy = COMMENT_BUTTON_CENTER
+  r = COMMENT_BUTTON_RADIUS
+  pad = 4
+  body_w, body_h = COMMENT_BUBBLE_SIZE
+  tail = COMMENT_BUBBLE_TAIL
+  left, right = cx - body_w / 2, cx + body_w / 2
+  top = cy - (body_h + tail) / 2
+  bottom = top + body_h
+  icon = COLOR_COMMENT_ICON + (255,)
+  cutout = COLOR_COMMENT_BUTTON + (255,)
+  bar_h = 10.0
+  bar_left = left + 26
+  upper_y = top + body_h / 2 - 11
+  lower_y = top + body_h / 2 + 11
+
+  def painter(draw: ImageDraw.ImageDraw, to_tile: Callable[[float, float], Point]) -> None:
+    ss = SUPERSAMPLE
+    draw.ellipse(_box(to_tile, cx - r, cy - r, cx + r, cy + r), fill=cutout)
+    # 말풍선 본체 (둥근 사각형) + 오른쪽 아래 각진 모서리 + 아래로 내려가는 삼각 꼬리
+    draw.rounded_rectangle(_box(to_tile, left, top, right, bottom), radius=16 * ss, fill=icon)
+    draw.rectangle(_box(to_tile, right - 22, bottom - 22, right, bottom), fill=icon)
+    draw.polygon(
+      [to_tile(right - 36, bottom - 1), to_tile(right, bottom - 1), to_tile(right, bottom + tail)], fill=icon
+    )
+    # 댓글 텍스트 두 줄 (위: 넓게, 아래: 짧게)
+    draw.rounded_rectangle(
+      _box(to_tile, bar_left, upper_y - bar_h / 2, right - 26, upper_y + bar_h / 2), radius=bar_h / 2 * ss, fill=cutout
+    )
+    draw.rounded_rectangle(
+      _box(to_tile, bar_left, lower_y - bar_h / 2, right - 52, lower_y + bar_h / 2), radius=bar_h / 2 * ss, fill=cutout
+    )
+
+  _paste_supersampled(canvas, (cx - r - pad, cy - r - pad), (2 * (r + pad), 2 * (r + pad)), painter)
+
+
+# ---------------------------------------------------------------------------
+# 손그림 빨간 마커 원 + 화살표 (2x 슈퍼샘플)
+# ---------------------------------------------------------------------------
+
+
+StrokePoint = Tuple[float, float, float]  # (x, y, 1x 기준 획 굵기)
+
+
+def marker_circle_path() -> List[StrokePoint]:
+  """저주파 흔들림 + 375° 오버드로 + 18–22px 굵기 변조가 들어간 결정적 손그림 원 경로."""
+  cx, cy = MARKER_CENTER
+  rx, ry = MARKER_RADII
+  tilt = math.radians(MARKER_TILT_DEG)
+  cos_t, sin_t = math.cos(tilt), math.sin(tilt)
+  w_min, w_max = MARKER_STROKE_RANGE
+  w_mid, w_amp = (w_min + w_max) / 2, (w_max - w_min) / 2
+
+  # 1x 기준 약 0.8px 간격으로 촘촘하게 스탬프 (각도 기준 ≈0.15°)
+  approx_len = math.pi * (rx + ry) * (MARKER_SWEEP_DEG / 360.0)
+  steps = max(720, int(approx_len / 0.8))
+  points: List[StrokePoint] = []
+  for i in range(steps + 1):
+    t = i / steps
+    theta = math.radians(MARKER_START_DEG + MARKER_SWEEP_DEG * t)
+    theta += 0.018 * math.sin(3 * theta + 1.3)  # 접선 방향 흔들림
+    wobble = (
+      1.0
+      + 0.022 * math.sin(2 * theta + 0.6)
+      + 0.011 * math.sin(3 * theta + 2.1)
+      + 0.006 * math.sin(5 * theta + 0.9)
+    )
+    drift = -6.0 + 14.0 * t  # 끝 획이 시작 획 바깥으로 살짝 비켜 겹치는 자연스러운 오버드로
+    ex = (rx * wobble + drift) * math.cos(theta)
+    ey = (ry * wobble + drift) * math.sin(theta)
+    x = cx + ex * cos_t - ey * sin_t
+    y = cy + ex * sin_t + ey * cos_t
+    width = w_mid + w_amp * math.sin(2 * math.pi * 2.3 * t + 0.4)
+    points.append((x, y, width))
+  return points
+
+
+def _sample_line(p0: Point, p1: Point, width: float, spacing: float = 0.8) -> List[StrokePoint]:
+  length = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+  steps = max(2, int(length / spacing))
+  return [
+    (p0[0] + (p1[0] - p0[0]) * i / steps, p0[1] + (p1[1] - p0[1]) * i / steps, width) for i in range(steps + 1)
+  ]
+
+
+def marker_arrow_path() -> List[StrokePoint]:
+  """살짝 휜 화살대(2차 베지어) + 열린 V 자 화살촉 경로."""
+  (x0, y0), (x1, y1) = ARROW_TAIL, ARROW_TIP
+  length = math.hypot(x1 - x0, y1 - y0)
+  # 진행 방향의 수직 벡터로 제어점을 밀어 손으로 그은 듯한 곡률
+  nx, ny = -(y1 - y0) / length, (x1 - x0) / length
+  ctrl = ((x0 + x1) / 2 + nx * ARROW_BOW, (y0 + y1) / 2 + ny * ARROW_BOW)
+  steps = max(2, int(length / 0.8))
+  points: List[StrokePoint] = []
+  for i in range(steps + 1):
+    t = i / steps
+    u = 1.0 - t
+    px = u * u * x0 + 2 * u * t * ctrl[0] + t * t * x1
+    py = u * u * y0 + 2 * u * t * ctrl[1] + t * t * y1
+    points.append((px, py, ARROW_STROKE))
+  for wing in ARROW_WINGS:
+    points.extend(_sample_line(ARROW_TIP, wing, ARROW_STROKE))
+  return points
+
+
+def _draw_marker_overlay(canvas: Image.Image) -> None:
+  """2160×3840 RGBA 오버레이에 원형 브러시를 스탬프한 뒤 LANCZOS 로 축소 합성한다."""
+  ss = MARKER_SUPERSAMPLE
+  overlay = Image.new("RGBA", (CANVAS_SIZE[0] * ss, CANVAS_SIZE[1] * ss), COLOR_MARKER + (0,))
+  draw = ImageDraw.Draw(overlay)
+  ink = COLOR_MARKER + (255,)
+  for x, y, width in marker_circle_path() + marker_arrow_path():
+    radius = width / 2 * ss
+    sx, sy = x * ss, y * ss
+    draw.ellipse((sx - radius, sy - radius, sx + radius, sy + radius), fill=ink)
+  small = overlay.resize(CANVAS_SIZE, _LANCZOS)
+  canvas.paste(small.convert("RGB"), (0, 0), small)
 
 
 # ---------------------------------------------------------------------------
@@ -284,72 +514,54 @@ def _encode_jpeg(image: Image.Image) -> bytes:
   raise RuntimeError("썸네일 JPEG 가 최저 품질에서도 1.5MB 이상입니다.")
 
 
-def render_like_thumbnail(like_count: int, out_path: Path) -> Path:
-  """좋아요 수를 담은 1080×1920 다크 시네마 JPG 썸네일을 만든다."""
+def build_like_thumbnail_image(like_count: int) -> Image.Image:
+  """v3-B Raw 2026 Shorts Heart UI 1080×1920 RGB 이미지를 만든다.
+
+  홍보 문구 0, 레터박스 0, 감시 브래킷 0, 싫어요 버튼 0 — 실제 쇼츠 화면 캡처처럼 보이도록 한다.
+  """
   if isinstance(like_count, bool) or not isinstance(like_count, int) or like_count < 0:
     raise ValueError("like_count 는 0 이상의 정수여야 합니다.")
+
+  # 1) 배경: 다크 모드 #0E0E0F + 중앙 앰비언트 글로우 + ±3 스크린 노이즈
+  canvas = _render_background()
+
+  # 2) 좋아요 원형 버튼 + 하트 (4x 슈퍼샘플)
+  _draw_like_button(canvas)
+
+  # 3) 실시간 좋아요 수 (숫자 + 쉼표만, 자릿수 티어 + 420px 안전 클램프)
+  draw = ImageDraw.Draw(canvas)
+  count_text = f"{like_count:,}"
+  count_font, _ = fit_count_font(like_count)
+  _, _, count_w, count_h = _text_box(draw, count_text, count_font)
+  _draw_text_ink_at(
+    draw, COUNT_CENTER[0] - count_w / 2, COUNT_CENTER[1] - count_h / 2, count_text, count_font, COLOR_WHITE
+  )
+
+  # 4) 흐린 댓글 버튼 (4x 슈퍼샘플) + '댓글' 라벨
+  _draw_comment_button(canvas)
+  draw = ImageDraw.Draw(canvas)
+  label_font = load_pretendard_font(COMMENT_LABEL_SIZE, FONT_MEDIUM)
+  _, _, label_w, _ = _text_box(draw, COMMENT_LABEL_TEXT, label_font)
+  _draw_text_ink_at(
+    draw,
+    COMMENT_BUTTON_CENTER[0] - label_w / 2,
+    COMMENT_LABEL_TOP,
+    COMMENT_LABEL_TEXT,
+    label_font,
+    COLOR_COMMENT_LABEL,
+  )
+
+  # 5) 손그림 빨간 마커 원 + 화살표 (2x 슈퍼샘플)
+  _draw_marker_overlay(canvas)
+  return canvas
+
+
+def render_like_thumbnail(like_count: int, out_path: Path) -> Path:
+  """좋아요 수를 담은 1080×1920 v3-B Shorts Heart UI JPG 썸네일을 원자적으로 저장한다."""
+  canvas = build_like_thumbnail_image(like_count)
   out_path = Path(out_path)
 
-  # 1) 배경: 비네트 + 그레인
-  light, dark = _grain_layers()
-  canvas = ImageChops.subtract(ImageChops.add(_vignette_background(), light), dark)
-  draw = ImageDraw.Draw(canvas)
-
-  # 2) 프레임: 레터박스 + 코너 브래킷
-  _draw_frame(draw)
-
-  # 3) 타이포그래피 측정
-  width = CANVAS_SIZE[0]
-  top_text = "이 영상의 좋아요는"
-  hero_text = f"{like_count:,}개"
-  stamp_text = "입니다."
-
-  top_font = load_serif_font(66, 700)
-  hero_font = fit_hero_font(draw, hero_text)
-  stamp_font = load_serif_font(74, 800)
-
-  _, _, top_w, top_h = _text_box(draw, top_text, top_font)
-  _, _, hero_w, hero_h = _text_box(draw, hero_text, hero_font)
-  _, _, stamp_w, stamp_h = _text_box(draw, stamp_text, stamp_font)
-
-  divider_w, divider_h = 140, 4
-  gap_top_divider, gap_divider_hero, gap_hero_stamp = 36, 64, 84
-  stamp_pad_x, stamp_pad_y = 56, 28
-  stamp_box_w = stamp_w + stamp_pad_x * 2
-  stamp_box_h = stamp_h + stamp_pad_y * 2
-
-  total_h = (
-    top_h + gap_top_divider + divider_h + gap_divider_hero
-    + hero_h + HERO_SHADOW_OFFSET + gap_hero_stamp + stamp_box_h
-  )
-  # 세이프존(340..1460) 정중앙에 블록 전체를 배치
-  y = SAFE_TOP + max(0, (SAFE_BOTTOM - SAFE_TOP - total_h) // 2)
-
-  # 4) 상단 문구 (세리프 700, 오프화이트)
-  _draw_text_ink_at(draw, (width - top_w) / 2, y, top_text, top_font, COLOR_OFFWHITE)
-  y += top_h + gap_top_divider
-
-  # 5) 크림슨 헤어라인 디바이더
-  divider_left = (width - divider_w) // 2
-  draw.rectangle((divider_left, y, divider_left + divider_w - 1, y + divider_h - 1), fill=COLOR_CRIMSON)
-  y += divider_h + gap_divider_hero
-
-  # 6) 히어로 숫자 (크림슨 하드 섀도 + 순백)
-  hero_left = (width - hero_w - HERO_SHADOW_OFFSET) / 2
-  _draw_text_ink_at(
-    draw, hero_left + HERO_SHADOW_OFFSET, y + HERO_SHADOW_OFFSET, hero_text, hero_font, COLOR_HERO_SHADOW
-  )
-  _draw_text_ink_at(draw, hero_left, y, hero_text, hero_font, COLOR_WHITE)
-  y += hero_h + HERO_SHADOW_OFFSET + gap_hero_stamp
-
-  # 7) 하단 Blood Crimson 0px 스탬프 + 순백 세리프 800
-  box_left = (width - stamp_box_w) // 2
-  draw.rectangle((box_left, y, box_left + stamp_box_w - 1, y + stamp_box_h - 1), fill=COLOR_CRIMSON)
-  _draw_text_ink_at(
-    draw, box_left + (stamp_box_w - stamp_w) / 2, y + (stamp_box_h - stamp_h) / 2, stamp_text, stamp_font, COLOR_WHITE
-  )
-
-  # 8) JPEG 인코딩 (1.5MB 미만 보장) → 원자적 저장
+  # JPEG 인코딩 (1.5MB 미만 보장) → 원자적 저장
   data = _encode_jpeg(canvas)
   out_path.parent.mkdir(parents=True, exist_ok=True)
   tmp_path = out_path.parent / f".{out_path.name}.{secrets.token_hex(6)}.tmp"
@@ -430,6 +642,7 @@ def load_quota_state(path: Path) -> Dict[str, Any]:
     "date": today,
     "units_used": 0,
     "last_like_count": None,
+    "last_thumb_like_count": None,  # thumbnails.set 성공 시에만 갱신
     "last_title": None,
     "last_video_id": None,
   }
@@ -440,7 +653,7 @@ def load_quota_state(path: Path) -> Dict[str, Any]:
     return state
   if not isinstance(saved, dict):
     return state
-  for key in ("last_like_count", "last_title", "last_video_id"):
+  for key in ("last_like_count", "last_thumb_like_count", "last_title", "last_video_id"):
     if key in saved:
       state[key] = saved[key]
   if saved.get("date") == today:
@@ -483,6 +696,36 @@ def resolve_quota_limit() -> int:
   """yt_auth.get_quota_limit() 를 사용하되 하드 상한 10,000 을 한 번 더 강제한다."""
   yt_auth = _import_yt_auth()
   return min(int(yt_auth.get_quota_limit()), HARD_MAX_DAILY_QUOTA)
+
+
+def resolve_thumb_conserve_threshold() -> int:
+  """EP03_THUMB_CONSERVE_THRESHOLD (기본 4,000) 를 읽는다. 0 이상 정수만 허용하고 10,000 으로 상한을 둔다."""
+  raw = os.environ.get("EP03_THUMB_CONSERVE_THRESHOLD", "").strip()
+  if not raw:
+    return DEFAULT_THUMB_CONSERVE_THRESHOLD
+  try:
+    value = int(raw)
+  except ValueError:
+    value = -1
+  if value < 0:
+    print(f"[경고] EP03_THUMB_CONSERVE_THRESHOLD 가 0 이상의 정수가 아니어서 기본값 "
+          f"{DEFAULT_THUMB_CONSERVE_THRESHOLD:,} 을 사용합니다.")
+    return DEFAULT_THUMB_CONSERVE_THRESHOLD
+  return min(value, HARD_MAX_DAILY_QUOTA)
+
+
+def should_conserve_thumbnail(state: Dict[str, Any], like_count: int, threshold: int) -> bool:
+  """오늘 사용량 > 임계값 이고 직전 썸네일 대비 변화폭 < 5 이면 True (썸네일 생략, 제목만 갱신)."""
+  if int(state["units_used"]) <= threshold:
+    return False
+  last_thumb = state.get("last_thumb_like_count")
+  if last_thumb is None:
+    return False
+  try:
+    last_thumb_value = int(last_thumb)
+  except (TypeError, ValueError):
+    return False  # 손상된 값이면 절약하지 않고 정상 갱신
+  return abs(like_count - last_thumb_value) < THUMB_CONSERVE_MIN_DELTA
 
 
 # ---------------------------------------------------------------------------
@@ -589,6 +832,50 @@ def _http_status(exc: BaseException) -> str:
   return str(getattr(getattr(exc, "resp", None), "status", "?"))
 
 
+def is_quota_exceeded_http_error(exc: BaseException) -> bool:
+  """HTTP 403 + quotaExceeded/dailyLimitExceeded 여부를 메모리 안에서만 판별한다.
+
+  응답 본문은 절대 출력/로그/예외 메시지에 포함하지 않는다 (판별 결과 bool 만 반환).
+  """
+  status = getattr(getattr(exc, "resp", None), "status", None)
+  try:
+    if int(status) != 403:  # type: ignore[arg-type]
+      return False
+  except (TypeError, ValueError):
+    return False
+
+  content = getattr(exc, "content", b"")
+  if isinstance(content, (bytes, bytearray)):
+    text = bytes(content).decode("utf-8", errors="replace")
+  elif isinstance(content, str):
+    text = content
+  else:
+    return False
+
+  try:
+    payload = json.loads(text)
+  except (json.JSONDecodeError, ValueError):
+    payload = None
+  if isinstance(payload, dict):
+    error = payload.get("error")
+    errors = error.get("errors") if isinstance(error, dict) else None
+    if isinstance(errors, list):
+      for item in errors:
+        if isinstance(item, dict) and item.get("reason") in QUOTA_EXCEEDED_REASONS:
+          return True
+  return any(reason in text for reason in QUOTA_EXCEEDED_REASONS)
+
+
+def _mark_quota_exhausted(state_file: Path, state: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
+  """403 quotaExceeded 감지 시 오늘 사용량을 하드 상한으로 마킹하고 quota_blocked 결과를 반환한다."""
+  state["units_used"] = HARD_MAX_DAILY_QUOTA
+  save_quota_state(state_file, state)
+  print(f"[쿼터 가드] YouTube API HTTP 403 (quotaExceeded) 감지 — 오늘 사용량을 "
+        f"{HARD_MAX_DAILY_QUOTA:,}/{HARD_MAX_DAILY_QUOTA:,} 으로 마킹하고 중단합니다.")
+  result["status"] = "quota_blocked"
+  return result
+
+
 def _build_updated_snippet(snippet: Dict[str, Any], new_title: str) -> Dict[str, Any]:
   """videos.update(part=snippet) 는 누락 필드를 지우므로 기존 메타데이터를 그대로 보존한다."""
   category_id = snippet.get("categoryId")
@@ -611,15 +898,22 @@ def sync_video_like_state(
   quota_limit: int = DEFAULT_DAILY_QUOTA_LIMIT,
   state_path: Optional[Path] = None,
   preview_out: Optional[Path] = None,
+  thumb_conserve_threshold: Optional[int] = None,
 ) -> Dict[str, Any]:
   """좋아요 수를 읽어 제목/썸네일을 동기화한다. 결과 요약 dict 를 반환한다.
 
   status: no_change | dry_run | applied | quota_blocked
+  HTTP 403 quotaExceeded 는 내부에서 감지해 quota_blocked 로 정상 반환하고, 그 외 HttpError 는 main() 으로 전파한다.
   """
   dry_run = not apply
   state_file = Path(state_path) if state_path is not None else resolve_quota_state_path()
   state = load_quota_state(state_file)
   limit = min(int(quota_limit), HARD_MAX_DAILY_QUOTA)
+  conserve_threshold = (
+    resolve_thumb_conserve_threshold()
+    if thumb_conserve_threshold is None
+    else max(0, min(int(thumb_conserve_threshold), HARD_MAX_DAILY_QUOTA))
+  )
   result: Dict[str, Any] = {
     "status": None,
     "video_id": video_id,
@@ -627,6 +921,7 @@ def sync_video_like_state(
     "units_used_this_run": 0,
     "writes": 0,
     "thumbnail_updated": False,
+    "thumb_conserved": False,
   }
 
   # 1) videos.list (1 unit) — 호출 전 쿼터 확인
@@ -635,10 +930,15 @@ def sync_video_like_state(
     result["status"] = "quota_blocked"
     return result
   try:
-    response = youtube.videos().list(part="snippet,statistics,processingDetails", id=video_id).execute()
-  finally:
-    charge_quota(state_file, state, COST_VIDEOS_LIST)
-    result["units_used_this_run"] += COST_VIDEOS_LIST
+    try:
+      response = youtube.videos().list(part="snippet,statistics,processingDetails", id=video_id).execute()
+    finally:
+      charge_quota(state_file, state, COST_VIDEOS_LIST)
+      result["units_used_this_run"] += COST_VIDEOS_LIST
+  except Exception as exc:
+    if is_quota_exceeded_http_error(exc):
+      return _mark_quota_exhausted(state_file, state, result)
+    raise
 
   # 2) 응답 검증
   items = response.get("items") or []
@@ -656,6 +956,8 @@ def sync_video_like_state(
   if like_count < 0:
     raise RuntimeError("likeCount 값이 음수입니다.")
   result["like_count"] = like_count
+  if like_count == 0:
+    print("[안내] likeCount=0: 2026 쇼츠 UI는 1개 이상부터 숫자 노출")
 
   # 3) 목표 제목
   target_title = format_target_title(like_count, template)
@@ -676,6 +978,15 @@ def sync_video_like_state(
   if processing_status != "succeeded":
     print(f"[안전 경고] processingStatus={processing_status!r} — 처리 완료 전에는 thumbnails.set 을 건너뜁니다.")
 
+  # 5-1) 바이럴 쿼터 절약 가드 (dry-run / apply 공통 적용)
+  if thumb_eligible and should_conserve_thumbnail(state, like_count, conserve_threshold):
+    last_thumb = int(state["last_thumb_like_count"])
+    print(f"[쿼터 절약] 오늘 사용량 {int(state['units_used']):,} > {conserve_threshold:,} units — "
+          f"직전 썸네일 대비 변화폭 {abs(like_count - last_thumb)} < {THUMB_CONSERVE_MIN_DELTA} 이므로 "
+          f"제목만 갱신하고 thumbnails.set 을 건너뜁니다.")
+    thumb_eligible = False
+    result["thumb_conserved"] = True
+
   # 6) dry-run: 쓰기 0회
   if dry_run:
     print("[dry-run] 쓰기 호출 없음 (videos.update / thumbnails.set 0회)")
@@ -684,7 +995,8 @@ def sync_video_like_state(
     print(f"  likeCount     : {like_count:,}")
     print(f"  processing    : {processing_status}")
     print(f"  썸네일 갱신   : {'예정' if thumb_eligible else '건너뜀'}"
-          f"{' (--title-only)' if title_only else ''}")
+          f"{' (--title-only)' if title_only else ''}"
+          f"{' (쿼터 절약)' if result['thumb_conserved'] else ''}")
     planned = COST_VIDEOS_UPDATE + (COST_THUMBNAILS_SET if thumb_eligible else 0)
     print(f"  --apply 예상  : {planned} units (오늘 {state['units_used']}/{limit})")
     if preview_out is not None:
@@ -719,10 +1031,15 @@ def sync_video_like_state(
 
     # videos.update (50 units)
     try:
-      youtube.videos().update(part="snippet", body={"id": video_id, "snippet": updated_snippet}).execute()
-    finally:
-      charge_quota(state_file, state, COST_VIDEOS_UPDATE)
-      result["units_used_this_run"] += COST_VIDEOS_UPDATE
+      try:
+        youtube.videos().update(part="snippet", body={"id": video_id, "snippet": updated_snippet}).execute()
+      finally:
+        charge_quota(state_file, state, COST_VIDEOS_UPDATE)
+        result["units_used_this_run"] += COST_VIDEOS_UPDATE
+    except Exception as exc:
+      if is_quota_exceeded_http_error(exc):
+        return _mark_quota_exhausted(state_file, state, result)
+      raise
     result["writes"] += 1
     state.update(last_like_count=like_count, last_title=target_title, last_video_id=video_id)
     save_quota_state(state_file, state)
@@ -733,15 +1050,23 @@ def sync_video_like_state(
       from googleapiclient.http import MediaFileUpload
 
       try:
-        youtube.thumbnails().set(
-          videoId=video_id,
-          media_body=MediaFileUpload(str(tmp_jpg), mimetype="image/jpeg"),
-        ).execute()
-      finally:
-        charge_quota(state_file, state, COST_THUMBNAILS_SET)
-        result["units_used_this_run"] += COST_THUMBNAILS_SET
+        try:
+          youtube.thumbnails().set(
+            videoId=video_id,
+            media_body=MediaFileUpload(str(tmp_jpg), mimetype="image/jpeg"),
+          ).execute()
+        finally:
+          charge_quota(state_file, state, COST_THUMBNAILS_SET)
+          result["units_used_this_run"] += COST_THUMBNAILS_SET
+      except Exception as exc:
+        if is_quota_exceeded_http_error(exc):
+          return _mark_quota_exhausted(state_file, state, result)
+        raise
       result["writes"] += 1
       result["thumbnail_updated"] = True
+      # 썸네일 반영 성공 시에만 절약 가드 기준값 갱신
+      state["last_thumb_like_count"] = like_count
+      save_quota_state(state_file, state)
       print(f"[apply] 썸네일 업데이트 완료 (likeCount={like_count:,})")
   finally:
     if tmp_jpg is not None:
@@ -773,7 +1098,7 @@ def _non_negative_int(raw: str) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
   parser = argparse.ArgumentParser(
-    description="yt-meta-sync Ep 3 실시간 좋아요 제목 + 다크 시네마 썸네일 업데이터 (owner-account 전용)",
+    description="yt-meta-sync Ep 3 실시간 좋아요 제목 + v3-B 쇼츠 하트 UI 썸네일 업데이터 (owner-account 전용)",
   )
   parser.add_argument("--preview-jpg", type=_non_negative_int, metavar="N",
                       help="오프라인 썸네일 샘플 생성 (0 units, 네트워크 없음)")
@@ -853,6 +1178,7 @@ def main(argv: Optional[list] = None) -> int:
           quota_limit=quota_limit,
           state_path=state_path,
           preview_out=args.out,
+          thumb_conserve_threshold=resolve_thumb_conserve_threshold(),
         )
     except HttpError as exc:
       # 응답 본문/헤더에는 민감 정보가 있을 수 있어 상태 코드만 출력
