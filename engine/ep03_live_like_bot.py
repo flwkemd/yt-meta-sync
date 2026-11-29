@@ -101,6 +101,7 @@ QUOTA_EXCEEDED_REASONS = frozenset({"quotaExceeded", "dailyLimitExceeded"})
 # 적응형 다단계 스케줄러
 ADAPTIVE_WINDOW_SEC = 240           # 1회 실행(5분 cron) 안에서 점검하는 최대 창 (t=0..240s)
 PHASE4_SKIP_WINDOW_SEC = 540.0      # Phase 4: 직전 점검 후 540초 미만이면 API 호출 없이 건너뜀 (≈10분 주기)
+SCHEDULED_PREWAKE_SEC = 180.0       # 예약 공개 시각 3분 전부터 Phase 1 감시 자동 점화
 SURGE_MIN_DELTA = 2                 # |좋아요 변화| >= 2 이면 Auto-Surge
 SURGE_DURATION_SEC = 1800.0         # Auto-Surge 유지 시간 (30분)
 # (phase, interval_sec, max_ticks)
@@ -118,6 +119,7 @@ VIDEO_TRACKING_DEFAULTS: Dict[str, Any] = {
   "last_title": None,
   "last_video_id": None,
   "published_at": None,
+  "scheduled_publish_at": None,
   "last_check_epoch": None,
   "last_like_delta": 0,
   "surge_until_epoch": 0.0,
@@ -754,13 +756,21 @@ def _optional_float(value: Any) -> Optional[float]:
 
 
 def should_skip_adaptive_run(state: Dict[str, Any], video_id: str, now_epoch: float) -> Tuple[bool, str]:
-  """Phase 4 사전 점검: API 호출(0 units) 없이 이번 적응형 실행을 건너뛸지 판단한다.
+  """사전 점검: API 호출(0 units) 없이 이번 적응형 실행을 건너뛸지 판단한다.
 
-  published_at 을 알고 있고(같은 영상), Phase 4 이며, 직전 점검 후 540초 미만이면 (True, 사유).
+  1) 예약 공개 대기 중(scheduled_publish_at - 180초 이전)이고 초기 썸네일 반영이 이미 완료되었으면 (True, 사유).
+  2) Phase 4(게시 후 96h+)이며 직전 점검 후 540초 미만이면 (True, 사유).
   """
   last_video_id = state.get("last_video_id")
   if last_video_id is not None and last_video_id != video_id:
     return False, "다른 영상의 상태 기록 — 새 영상으로 판단해 점검을 진행합니다."
+  scheduled_dt = parse_iso8601_utc(state.get("scheduled_publish_at"))
+  if scheduled_dt is not None and float(now_epoch) < scheduled_dt.timestamp() - SCHEDULED_PREWAKE_SEC:
+    if state.get("last_thumb_like_count") is not None:
+      mins_left = max(0.0, (scheduled_dt.timestamp() - float(now_epoch)) / 60.0)
+      return True, (f"예약 공개 대기 중 ({state.get('scheduled_publish_at')}, 약 {mins_left:.0f}분 남음) — "
+                    "초기 썸네일 동기화 완료 상태이므로 공개 3분 전까지 API 0 units 로 대기합니다.")
+    return False, "예약 공개 대기 중이지만 초기 썸네일 미반영 상태여서 1회 점검을 진행합니다."
   published_at = state.get("published_at")
   age_hours = compute_age_hours(published_at, now_epoch)
   if age_hours is None:
@@ -851,6 +861,8 @@ def _sanitize_tracking_fields(state: Dict[str, Any]) -> None:
   """새 추적 필드의 타입을 보정한다 (손상된 값은 기본값으로)."""
   published_at = state.get("published_at")
   state["published_at"] = published_at if isinstance(published_at, str) and published_at.strip() else None
+  scheduled_at = state.get("scheduled_publish_at")
+  state["scheduled_publish_at"] = scheduled_at if isinstance(scheduled_at, str) and scheduled_at.strip() else None
   state["last_check_epoch"] = _optional_float(state.get("last_check_epoch"))
   state["last_write_epoch"] = _optional_float(state.get("last_write_epoch"))
   state["surge_until_epoch"] = _optional_float(state.get("surge_until_epoch")) or 0.0
@@ -1192,7 +1204,7 @@ def sync_video_like_state(
     return result
   try:
     try:
-      response = youtube.videos().list(part="snippet,statistics,processingDetails", id=video_id).execute()
+      response = youtube.videos().list(part="snippet,status,statistics,processingDetails", id=video_id).execute()
     finally:
       charge_quota(state_file, state, COST_VIDEOS_LIST)
       result["units_used_this_run"] += COST_VIDEOS_LIST
@@ -1207,6 +1219,7 @@ def sync_video_like_state(
     raise RuntimeError("영상을 찾지 못했습니다. video ID 와 인증 계정(채널 전용 비공개 OAuth 계정) 소유 여부를 확인하세요.")
   item = items[0]
   snippet = item.get("snippet") or {}
+  status_obj = item.get("status") or {}
   statistics = item.get("statistics") or {}
   if "likeCount" not in statistics:
     raise RuntimeError("likeCount 를 읽을 수 없습니다 (좋아요 수 비공개 여부를 확인하세요).")
@@ -1220,7 +1233,7 @@ def sync_video_like_state(
   if like_count == 0:
     print("[안내] likeCount=0: 2026 쇼츠 UI는 1개 이상부터 숫자 노출")
 
-  # 2-1) 점검 텔레메트리 + Auto-Surge (모든 결과 상태에서 저장)
+  # 2-1) 점검 텔레메트리 + 예약 시각(publishAt) 감지 + Auto-Surge
   prev_like_count = state.get("last_like_count")
   try:
     prev_value: Optional[int] = int(prev_like_count) if prev_like_count is not None else None
@@ -1228,9 +1241,15 @@ def sync_video_like_state(
     prev_value = None
   like_delta = like_count - prev_value if prev_value is not None else 0
   result["like_delta"] = like_delta
-  published_at = snippet.get("publishedAt")
-  if isinstance(published_at, str) and published_at.strip():
-    state["published_at"] = published_at
+  sched_publish_at = status_obj.get("publishAt")
+  if isinstance(sched_publish_at, str) and sched_publish_at.strip():
+    state["scheduled_publish_at"] = sched_publish_at
+    state["published_at"] = sched_publish_at
+  else:
+    state["scheduled_publish_at"] = None
+    published_at = snippet.get("publishedAt")
+    if isinstance(published_at, str) and published_at.strip():
+      state["published_at"] = published_at
   if prev_value is not None and abs(like_delta) >= SURGE_MIN_DELTA:
     existing_surge = _optional_float(state.get("surge_until_epoch")) or 0.0
     state["surge_until_epoch"] = max(existing_surge, now + SURGE_DURATION_SEC)
@@ -1498,9 +1517,14 @@ def run_adaptive_loop(
         print("[adaptive] quota_blocked — 루프를 즉시 중단합니다.")
         break
 
-      # 틱 이후 Phase 재평가 (Auto-Surge 즉시 반영)
+      # 틱 이후 Phase 재평가 (예약 대기 중이면 1틱 후 즉시 종료, 공개 3분 전부터 Phase 1 가동)
       now = now_fn()
       state = load_quota_state(state_file, now)
+      sched_dt = parse_iso8601_utc(state.get("scheduled_publish_at"))
+      if sched_dt is not None and now < sched_dt.timestamp() - SCHEDULED_PREWAKE_SEC:
+        phases.append(0)
+        print(f"[adaptive] 예약 공개 대기 중 ({state.get('scheduled_publish_at')}) — 1회 점검 후 루프를 마칩니다.")
+        break
       age_hours = compute_age_hours(state.get("published_at"), now)
       phase, interval, max_ticks = determine_adaptive_phase(
         age_hours, now, _optional_float(state.get("surge_until_epoch")) or 0.0
