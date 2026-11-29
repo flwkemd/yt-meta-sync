@@ -1,7 +1,10 @@
-# yt-meta-sync Ep 3 — 실시간 좋아요 수 제목 + 다크 시네마 썸네일 동기화
-# - 저장소 Variables: EP03_VIDEO_ID (필수, 비어 있으면 러너 없이 건너뜀), YT_DAILY_QUOTA_LIMIT, EP03_TITLE_TEMPLATE
-# - 저장소 Secrets  : YT_TOKEN_JSON (필수), YT_CLIENT_SECRET_JSON (선택)
+# 더라이어(@theliarkr) Ep 3 — 실시간 좋아요 수 제목 + v3-B 쇼츠 하트 UI 썸네일 동기화
+# - 저장소 Variables: EP03_VIDEO_ID (필수, 비어 있으면 러너 없이 건너뜀), YT_DAILY_QUOTA_LIMIT, EP03_TITLE_TEMPLATE,
+#                     EP03_THUMB_CONSERVE_THRESHOLD (기본 3000), EP03_VIRAL_PACE_THRESHOLD (기본 5500)
+# - 저장소 Secrets  : YT_TOKEN_JSON (필수, 채널 전용 비공개 OAuth 계정 토큰), YT_CLIENT_SECRET_JSON (선택)
 # - 쿼터 상태 파일은 actions/cache 로 실행 간에 이어 붙여 일일 누적 쿼터 가드를 유지한다.
+# - GitHub Actions cron 최소 주기(5분)를 넘기 위해 예약 실행은 --adaptive 로 1회 실행 안에서
+#   게시 후 경과 시간에 맞춰 최대 240초 동안 1분/3분/5분/10분 주기로 점검한다.
 name: Ep 03 Live Like Title & Thumbnail Sync
 
 on:
@@ -20,6 +23,10 @@ on:
         description: '썸네일 생략 (제목만 업데이트)'
         type: boolean
         default: false
+      adaptive:
+        description: '적응형 다단계 주기 루프 실행 (false: 1회 단발 / true: 최대 4분 적응형 루프)'
+        type: boolean
+        default: false
 
 concurrency:
   group: ep03-live-like
@@ -34,7 +41,8 @@ jobs:
     # 수동 실행은 아래 guard 단계에서 건너뜀 사유를 로그로 남긴다.
     if: ${{ vars.EP03_VIDEO_ID != '' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    # 적응형 루프 최대 240초 + 설치/캐시 여유
+    timeout-minutes: 7
     steps:
       - name: Guard — EP03_VIDEO_ID 확인
         id: guard
@@ -58,6 +66,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: '**/requirements-yt.txt'
 
       - name: Install packages
         if: steps.guard.outputs.should_run == 'true'
@@ -88,11 +98,13 @@ jobs:
           EP03_VIDEO_ID: ${{ vars.EP03_VIDEO_ID }}
           YT_DAILY_QUOTA_LIMIT: ${{ vars.YT_DAILY_QUOTA_LIMIT || '9000' }}
           EP03_TITLE_TEMPLATE: ${{ vars.EP03_TITLE_TEMPLATE }}
-          EP03_THUMB_CONSERVE_THRESHOLD: ${{ vars.EP03_THUMB_CONSERVE_THRESHOLD || '4000' }}
+          EP03_THUMB_CONSERVE_THRESHOLD: ${{ vars.EP03_THUMB_CONSERVE_THRESHOLD || '3000' }}
+          EP03_VIRAL_PACE_THRESHOLD: ${{ vars.EP03_VIRAL_PACE_THRESHOLD || '5500' }}
           EP03_QUOTA_STATE_PATH: ${{ github.workspace }}/.ep03-state/quota_state.json
           EVENT_NAME: ${{ github.event_name }}
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_TITLE_ONLY: ${{ inputs.title_only }}
+          INPUT_ADAPTIVE: ${{ inputs.adaptive }}
         run: |
           set -euo pipefail
 
@@ -102,16 +114,22 @@ jobs:
             exit 1
           fi
 
-          # 예약 실행 또는 수동 apply → --apply, 그 외 → --dry-run
-          if [ "${EVENT_NAME}" = "schedule" ] || { [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_MODE}" = "apply" ]; }; then
-            MODE_FLAG="--apply"
+          FLAGS=()
+          if [ "${EVENT_NAME}" = "schedule" ]; then
+            # 예약 실행: 항상 실제 반영 + 적응형 다단계 루프
+            FLAGS+=(--apply --adaptive)
           else
-            MODE_FLAG="--dry-run"
-          fi
-
-          EXTRA_FLAGS=""
-          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_TITLE_ONLY}" = "true" ]; then
-            EXTRA_FLAGS="--title-only"
+            if [ "${INPUT_MODE:-}" = "apply" ]; then
+              FLAGS+=(--apply)
+            else
+              FLAGS+=(--dry-run)
+            fi
+            if [ "${INPUT_TITLE_ONLY:-}" = "true" ]; then
+              FLAGS+=(--title-only)
+            fi
+            if [ "${INPUT_ADAPTIVE:-}" = "true" ]; then
+              FLAGS+=(--adaptive)
+            fi
           fi
 
           # round-studio/ 가 저장소 루트이거나 상위 저장소의 하위 폴더인 경우 모두 지원
@@ -125,7 +143,7 @@ jobs:
           fi
 
           cd "${BOT_ROOT}"
-          python engine/ep03_live_like_bot.py ${MODE_FLAG} ${EXTRA_FLAGS} --skip-if-no-video-id
+          python engine/ep03_live_like_bot.py "${FLAGS[@]}" --skip-if-no-video-id
 
       - name: Save quota state
         if: always() && steps.guard.outputs.should_run == 'true'

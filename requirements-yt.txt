@@ -1,4 +1,4 @@
-# YouTube Data API v3 dependencies for target-channel (round-studio/.venv)
+# YouTube Data API v3 dependencies for @theliarkr (round-studio/.venv)
 # Account scope: owner-account ONLY
 google-api-python-client==2.198.0
 google-auth-oauthlib==1.3.1

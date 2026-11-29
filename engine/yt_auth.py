@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-yt-meta-sync YouTube Data API v3 로컬 OAuth · 읽기 전용 검증 헬퍼.
+더라이어(@theliarkr) YouTube Data API v3 로컬 OAuth · 읽기 전용 검증 헬퍼.
 
-계정 범위: owner-account 전용 (다른 계정은 이 모듈에서 참조·사용하지 않는다)
+계정 범위: 채널 전용 비공개 OAuth 계정 (다른 계정은 이 모듈에서 참조·사용하지 않는다)
 
 사용법:
   .venv/bin/python engine/yt_auth.py --dry-run                   # 오프라인 점검 (0 units, 네트워크 없음) [기본값]
@@ -56,6 +56,8 @@ SCOPES = ["https://www.googleapis.com/auth/youtube.force-ssl"]
 
 DEFAULT_CLIENT_SECRET_REL = ".secrets/yt_client_secret.json"
 DEFAULT_TOKEN_REL = ".secrets/yt_token.json"
+# 기본 경로에 토큰이 없을 때 .secrets/ 안에서 찾을 토큰 파일 패턴 (정확히 1개일 때만 자동 선택)
+TOKEN_GLOB_PATTERN = "yt_token*.json"
 
 # YouTube Data API v3 일일 하드 한도 (이 값을 넘는 설정은 무시되고 상한 적용)
 HARD_MAX_DAILY_QUOTA = 10000
@@ -90,8 +92,27 @@ def get_client_secret_path() -> Path:
 
 
 def get_token_path() -> Path:
-  """YT_TOKEN_PATH 환경변수 또는 기본 경로를 반환한다."""
-  return _resolve_studio_path(os.environ.get("YT_TOKEN_PATH"), DEFAULT_TOKEN_REL)
+  """토큰 경로를 결정한다 (파일 내용은 읽지 않고 경로/존재 여부만 확인).
+
+  1) YT_TOKEN_PATH 환경변수가 있으면 그 경로
+  2) STUDIO_ROOT/.secrets/yt_token.json 이 있으면 그 경로
+  3) .secrets/ 안의 yt_token*.json 이 정확히 1개면 그 파일 (계정별 파일명을 코드에 하드코딩하지 않기 위함)
+  4) 그 외에는 기본 경로 (토큰 생성 위치)
+  """
+  raw = (os.environ.get("YT_TOKEN_PATH") or "").strip()
+  if raw:
+    return _resolve_studio_path(raw, DEFAULT_TOKEN_REL)
+
+  default_path = STUDIO_ROOT / DEFAULT_TOKEN_REL
+  if default_path.is_file():
+    return default_path.resolve()
+
+  secrets_dir = STUDIO_ROOT / ".secrets"
+  if secrets_dir.is_dir():
+    matches = sorted(p for p in secrets_dir.glob(TOKEN_GLOB_PATTERN) if p.is_file())
+    if len(matches) == 1:
+      return matches[0].resolve()
+  return default_path
 
 
 def get_quota_limit() -> int:
@@ -344,7 +365,7 @@ def get_credentials(
   if not interactive:
     raise RuntimeError(
       "사용 가능한 YouTube 토큰이 없습니다. 먼저 `.venv/bin/python engine/yt_auth.py --auth-only` 를 실행해 "
-      "owner-account 계정으로 인증하세요."
+      "채널 전용 비공개 OAuth 계정으로 인증하세요."
     )
 
   secret_report = validate_client_secret_file(secret_path)
@@ -404,7 +425,7 @@ def verify_channel_readonly(youtube: Any, max_videos: int = DEFAULT_RECENT_VIDEO
   items = channel_resp.get("items", [])
   if not items:
     raise RuntimeError(
-      "인증된 계정에서 채널을 찾지 못했습니다. 인증한 계정이 target-channel 채널 권한을 가진 owner-account 인지 확인하세요."
+      "인증된 계정에서 채널을 찾지 못했습니다. 인증한 계정이 @theliarkr 채널 권한을 가진 채널 전용 비공개 OAuth 계정인지 확인하세요."
     )
   channel = items[0]
   snippet = channel.get("snippet", {})
@@ -499,7 +520,7 @@ def run_dry_run() -> int:
   print("[yt_auth] 오프라인 점검 (--dry-run, API 호출 0 units)")
   print(f"  STUDIO_ROOT: {STUDIO_ROOT}")
   print(f"  계정 범위 (SCOPES): {', '.join(SCOPES)}")
-  print("  계정: owner-account 전용 (target-channel 채널)")
+  print("  계정: 채널 전용 비공개 OAuth 계정 (@theliarkr 채널)")
   print()
   print(f"[client secret] 경로: {secret_path}")
   _print_report("client secret 상태", secret_report)
@@ -525,7 +546,7 @@ def run_auth_only() -> int:
   secret_path = get_client_secret_path()
   token_path = get_token_path()
 
-  print("[auth-only] 브라우저가 열리면 owner-account 계정을 선택하고 target-channel 채널 권한을 허용하세요.")
+  print("[auth-only] 브라우저가 열리면 채널 전용 비공개 OAuth 계정을 선택하고 @theliarkr 채널 권한을 허용하세요.")
   try:
     get_credentials(interactive=True, client_secret_path=secret_path, token_path=token_path)
   except (RuntimeError, ValueError, OSError, GoogleAuthError) as exc:
@@ -583,7 +604,7 @@ def run_check(interactive: bool) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
   parser = argparse.ArgumentParser(
-    description="yt-meta-sync YouTube Data API v3 로컬 OAuth · 읽기 전용 검증 헬퍼 (owner-account 전용)",
+    description="더라이어 YouTube Data API v3 로컬 OAuth · 읽기 전용 검증 헬퍼 (채널 전용 비공개 OAuth 계정)",
   )
   mode_group = parser.add_mutually_exclusive_group()
   mode_group.add_argument(
