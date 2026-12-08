@@ -143,6 +143,8 @@ QUOTA_TIMEZONE = "America/Los_Angeles"  # YouTube 쿼터는 태평양 시간 자
 VIDEO_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{11}$")
 # 제목에 넣으면 안 되는 제어 문자 (개행 포함)
 CONTROL_CHARS_PATTERN = re.compile(r"[\x00-\x1f\x7f-\x9f  ]")
+# 제목에서 전체 숫자 토큰만 정확히 추출 ('19개입니다' 를 '9개입니다' 로 오인하지 않기 위함)
+TITLE_COUNT_PATTERN = re.compile(r"(?:^|[^\d,])(\d[\d,]*)개입니다")
 
 # --- 썸네일 사양 (v4 C안: 글씨 0% 초고대비 1.35x 확대 + 굵은 #FF0000 마커, 하단 제목 보호) ---
 CANVAS_SIZE = (1080, 1920)
@@ -1262,7 +1264,7 @@ def sync_video_like_state(
     existing_surge = _optional_float(state.get("surge_until_epoch")) or 0.0
     state["surge_until_epoch"] = max(existing_surge, now + SURGE_DURATION_SEC)
     result["surge_triggered"] = True
-    print(f"[Velocity-Boost] 좋아요 급상승 {like_delta:+d} (|Δ| >= {SURGE_MIN_DELTA}) — "
+    print(f"[Velocity-Boost] 좋아요 급변 {like_delta:+d} (|Δ| >= {SURGE_MIN_DELTA}) — "
           f"다음 주기 {TURBO_POLL_SEC}초 초고속 터보 가동!")
   new_idle_streak, next_poll_sec = compute_velocity_poll_sec(
     like_delta,
@@ -1281,10 +1283,17 @@ def sync_video_like_state(
   )
   save_quota_state(state_file, state)
 
-  # 3) 목표 제목 및 제목/썸네일 갱신 필요 여부 분리 판별 (실제 라이브 제목 기준 멱등성 가드 포함)
+  # 3) 목표 제목 및 제목/썸네일 갱신 필요 여부 분리 판별 (상승·하락 양방향 + 전체 숫자 토큰 일치 멱등성 가드)
   target_title = format_target_title(display_count, template)
   current_title = snippet.get("title", "")
-  title_has_target_token = (current_title == target_title) or (f"{display_count:,}개입니다" in current_title)
+  title_match = TITLE_COUNT_PATTERN.search(current_title)
+  current_title_count: Optional[int] = None
+  if title_match:
+    try:
+      current_title_count = int(title_match.group(1).replace(",", ""))
+    except ValueError:
+      current_title_count = None
+  title_has_target_token = (current_title == target_title) or (current_title_count == display_count)
   title_needs_update = not title_has_target_token
   last_thumb_raw = state.get("last_thumb_like_count")
   thumb_already_initialized = prev_video_id == video_id and last_thumb_raw is not None and not isinstance(last_thumb_raw, bool)
