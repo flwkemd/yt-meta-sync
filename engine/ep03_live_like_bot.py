@@ -90,17 +90,17 @@ COST_THUMBNAILS_SET = 50
 HARD_MAX_DAILY_QUOTA = 10000
 DEFAULT_DAILY_QUOTA_LIMIT = 9000
 
-# 3단계 스마트 바이럴 쿼터 페이서
-# Tier 2: 오늘 사용량 > 3,000 이면 직전 썸네일 대비 변화폭 < max(5, 좋아요 // 25) 일 때 썸네일 생략
-DEFAULT_THUMB_CONSERVE_THRESHOLD = 3000
+# 속도 기반 터보 + 무변화 미세 백오프 + 최후 쿼터 안전망(8,200 units+)
+# 0 ~ 8,200 units 구간에서는 개수 비례 감속 없이 실시간 상승 속도(delta) 기반으로만 주기를 결정한다.
+TURBO_POLL_SEC = 35                 # 급상승(delta >= 2): 35초 초고속 터보
+BASE_POLL_SEC = 60                  # 일반 상승(delta == 1) / 기본 기준 주기: 60초
+IDLE_BACKOFF_STEP_SEC = 15          # 무변화(delta == 0) 시 +15초씩 미세 증가
+MAX_IDLE_POLL_SEC = 300             # 무변화 백오프 상한: 300초 (5분)
+DEFAULT_THUMB_CONSERVE_THRESHOLD = 8200
 THUMB_CONSERVE_MIN_DELTA = 5
 THUMB_CONSERVE_RATIO_DIVISOR = 25
-# Tier 3: 오늘 사용량 > 5,500 이면 PT 자정까지 쓰기 간격을 분산 (최대 600초)
-DEFAULT_VIRAL_PACE_THRESHOLD = 5500
-ADAPTIVE_QUOTA_HIGH_THRESHOLD = 5000
-ADAPTIVE_LOW_MAX_LIKES = 15
-ADAPTIVE_MID_MAX_LIKES = 49
-DEFAULT_DAEMON_POLL_SEC = 60
+DEFAULT_VIRAL_PACE_THRESHOLD = 8200
+DEFAULT_DAEMON_POLL_SEC = BASE_POLL_SEC
 MAX_PACE_COOLDOWN_SEC = 600
 QUOTA_EXCEEDED_REASONS = frozenset({"quotaExceeded", "dailyLimitExceeded"})
 
@@ -128,6 +128,8 @@ VIDEO_TRACKING_DEFAULTS: Dict[str, Any] = {
   "scheduled_publish_at": None,
   "last_check_epoch": None,
   "last_like_delta": 0,
+  "idle_streak": 0,
+  "next_poll_sec": BASE_POLL_SEC,
   "surge_until_epoch": 0.0,
   "last_write_epoch": None,
 }
@@ -742,31 +744,31 @@ def effective_display_like_count(like_count: int) -> int:
   return max(MIN_DISPLAY_LIKES, int(like_count))
 
 
-def compute_adaptive_write_cooldown_sec(
-  display_count: int,
-  units_used: int,
-  like_delta: int = 0,
-) -> int:
-  """좋아요 구간·상승 속도·누적 쿼터에 따른 최소 쓰기 쿨다운(초)을 반환한다.
+def compute_velocity_poll_sec(
+  like_delta: int,
+  idle_streak: int = 0,
+  *,
+  has_prev: bool = True,
+) -> Tuple[int, int]:
+  """실시간 상승 속도(Velocity-Boost) + 무변화 미세 백오프(Idle Micro-Backoff) 주기를 계산한다.
 
-  - 저구간(1~15개) & 쿼터 < 5,000       : 60초 (1분마다 즉각 반영)
-  - 중반(16~49개) & 쿼터 < 5,000       : 120초(16~30개) → 180초(31~49개 또는 급등 |Δ|>=3)
-  - 대폭발(50개+ 또는 쿼터 >= 5,000)   : 300~600초
+  반환: (new_idle_streak, next_poll_sec)
+  - 첫 점검(has_prev=False)        : (0, 60s)
+  - 급상승(|delta| >= 2)            : (0, 35s) — 물 들어올 때 초고속 터보 가속
+  - 일반 상승(|delta| == 1)         : (0, 60s) — 1분 고속 유지
+  - 무변화(delta == 0)              : (streak+1, min(300s, 60s + 15s * (streak+1)))
+                                      → 75s, 90s, 105s, 120s ... 300s
   """
-  used = int(units_used)
-  count = max(MIN_DISPLAY_LIKES, int(display_count))
+  if not has_prev:
+    return 0, BASE_POLL_SEC
   abs_delta = abs(int(like_delta))
-  if used >= ADAPTIVE_QUOTA_HIGH_THRESHOLD or count > ADAPTIVE_MID_MAX_LIKES:
-    if used >= 7000 or abs_delta >= 10:
-      return 600
-    if used >= 6000 or abs_delta >= 5:
-      return 450
-    return 300
-  if count > ADAPTIVE_LOW_MAX_LIKES:
-    if count > 30 or abs_delta >= 3:
-      return 180
-    return 120
-  return 60
+  if abs_delta >= 2:
+    return 0, TURBO_POLL_SEC
+  if abs_delta == 1:
+    return 0, BASE_POLL_SEC
+  new_streak = max(0, int(idle_streak)) + 1
+  next_sec = min(MAX_IDLE_POLL_SEC, BASE_POLL_SEC + IDLE_BACKOFF_STEP_SEC * new_streak)
+  return new_streak, next_sec
 
 
 def compute_viral_write_pacing(
@@ -780,61 +782,47 @@ def compute_viral_write_pacing(
   like_delta: int = 0,
   adaptive_cooldown: bool = False,
 ) -> Dict[str, Any]:
-  """Tier 3 (사용량 > viral_threshold) 및 적응형 쿨다운 쓰기 간격을 계산한다.
+  """최후 쿼터 안전망 (당일 누적 사용량 >= viral_threshold, 기본 8,200 units 이상일 때만 작동).
 
-  PT 자정까지 1분당 1회 읽기(videos.list 1 unit)를 예약하고, 남은 쿼터로 가능한 쓰기(50 units) 횟수로
-  남은 시간을 나눠 최소 쓰기 간격을 정한다 (최대 600초). adaptive_cooldown=True 이면 좋아요 구간별
-  점진적 쿨다운(1~15: 60s / 16~49: 120~180s / 50+ or 5,000+: 300~600s)도 함께 적용한다.
+  0 ~ 8,200 units 구간에서는 누적 좋아요 개수나 상승 속도와 무관하게 쓰기 지연을 걸지 않아
+  Velocity-Boost(35s / 60s) 가 100% 자유롭게 즉시 반영된다.
+  8,200 units 이상 도달 시에만 PT 자정 초기화까지 남은 쿼터로 쓰기 간격을 보호한다(최대 600초).
   """
+  del display_count, like_delta, adaptive_cooldown  # 개수 비례 감속 폐지 (속도 기반 풀가동)
   limit = min(int(quota_limit), HARD_MAX_DAILY_QUOTA)
   used = int(units_used)
   seconds_left = seconds_until_pt_midnight(now_epoch)
   reserved_reads = max(0, int(math.ceil(seconds_left / 60.0)))
   headroom = limit - used - reserved_reads
-  quota_tier_active = used > int(viral_threshold)
-  adaptive_min = (
-    compute_adaptive_write_cooldown_sec(
-      display_count if display_count is not None else MIN_DISPLAY_LIKES,
-      used,
-      like_delta,
-    )
-    if adaptive_cooldown
-    else 0
-  )
+  quota_tier_active = used >= int(viral_threshold)
   result: Dict[str, Any] = {
-    "active": quota_tier_active or adaptive_min > 0,
+    "active": quota_tier_active,
     "quota_tier_active": quota_tier_active,
-    "adaptive_cooldown_sec": adaptive_min,
     "seconds_until_reset": seconds_left,
     "reserved_reads": reserved_reads,
     "headroom_units": headroom,
     "remaining_writes": None,
-    "min_write_interval_sec": adaptive_min,
+    "min_write_interval_sec": 0,
     "elapsed_since_write": None,
     "should_wait": False,
     "wait_sec": 0.0,
   }
-  if not result["active"]:
+  if not quota_tier_active:
     return result
 
-  min_interval = adaptive_min
-  if quota_tier_active:
-    remaining_writes = max(1, headroom // COST_VIDEOS_UPDATE)
-    raw_interval = seconds_left / remaining_writes
-    quota_min = 0 if raw_interval <= 60.0 else min(MAX_PACE_COOLDOWN_SEC, int(math.ceil(raw_interval)))
-    result["remaining_writes"] = remaining_writes
-    min_interval = max(min_interval, quota_min)
+  remaining_writes = max(1, headroom // COST_VIDEOS_UPDATE)
+  raw_interval = seconds_left / remaining_writes
+  min_interval = 0 if raw_interval <= 35.0 else min(MAX_PACE_COOLDOWN_SEC, int(math.ceil(raw_interval)))
+  result["remaining_writes"] = remaining_writes
   result["min_write_interval_sec"] = min_interval
 
   last_write = _optional_float(last_write_epoch)
-  if last_write is not None:
+  if last_write is not None and min_interval > 0:
     elapsed = float(now_epoch) - last_write
     result["elapsed_since_write"] = elapsed
-    # 60초 주기 1분 즉각 반영 시 ±1.5초 타이머 지터로 다음 분으로 밀리지 않게 한다
-    effective_min = 58.0 if min_interval == 60 else float(min_interval)
-    if 0.0 <= elapsed < effective_min:
+    if 0.0 <= elapsed < min_interval:
       result["should_wait"] = True
-      result["wait_sec"] = max(1.0, float(min_interval) - elapsed)
+      result["wait_sec"] = min_interval - elapsed
   return result
 
 
@@ -872,6 +860,15 @@ def _sanitize_tracking_fields(state: Dict[str, Any]) -> None:
     state["last_like_delta"] = int(state.get("last_like_delta") or 0)
   except (TypeError, ValueError):
     state["last_like_delta"] = 0
+  try:
+    state["idle_streak"] = max(0, int(state.get("idle_streak") or 0))
+  except (TypeError, ValueError):
+    state["idle_streak"] = 0
+  try:
+    poll = int(state.get("next_poll_sec") or BASE_POLL_SEC)
+    state["next_poll_sec"] = max(TURBO_POLL_SEC, min(MAX_IDLE_POLL_SEC, poll))
+  except (TypeError, ValueError):
+    state["next_poll_sec"] = BASE_POLL_SEC
 
 
 def load_quota_state(path: Path, now_epoch: Optional[float] = None) -> Dict[str, Any]:
@@ -1185,6 +1182,8 @@ def sync_video_like_state(
     "like_count": None,
     "display_like_count": None,
     "like_delta": 0,
+    "idle_streak": 0,
+    "next_poll_sec": BASE_POLL_SEC,
     "units_used_this_run": 0,
     "writes": 0,
     "title_updated": False,
@@ -1260,12 +1259,21 @@ def sync_video_like_state(
     existing_surge = _optional_float(state.get("surge_until_epoch")) or 0.0
     state["surge_until_epoch"] = max(existing_surge, now + SURGE_DURATION_SEC)
     result["surge_triggered"] = True
-    print(f"[Auto-Surge] 좋아요 변화 {like_delta:+d} (|Δ| >= {SURGE_MIN_DELTA}) — "
-          f"{int(SURGE_DURATION_SEC // 60)}분 동안 Phase 1 (1분 주기) 로 승격합니다.")
+    print(f"[Velocity-Boost] 좋아요 급상승 {like_delta:+d} (|Δ| >= {SURGE_MIN_DELTA}) — "
+          f"다음 주기 {TURBO_POLL_SEC}초 초고속 터보 가동!")
+  new_idle_streak, next_poll_sec = compute_velocity_poll_sec(
+    like_delta,
+    int(state.get("idle_streak") or 0),
+    has_prev=(prev_value is not None),
+  )
+  result["idle_streak"] = new_idle_streak
+  result["next_poll_sec"] = next_poll_sec
   state.update(
     last_check_epoch=now,
     last_like_count=like_count,
     last_like_delta=like_delta,
+    idle_streak=new_idle_streak,
+    next_poll_sec=next_poll_sec,
     last_video_id=video_id,
   )
   save_quota_state(state_file, state)
@@ -1553,15 +1561,23 @@ def run_adaptive_loop(
         print(f"[adaptive] 예약 공개 대기 중 ({state.get('scheduled_publish_at')}) — 1회 점검 후 루프를 마칩니다.")
         break
       age_hours = compute_age_hours(state.get("published_at"), now)
-      phase, interval, max_ticks = determine_adaptive_phase(
+      phase, phase_interval, max_ticks = determine_adaptive_phase(
         age_hours, now, _optional_float(state.get("surge_until_epoch")) or 0.0
       )
+      # Velocity-Boost & Idle Micro-Backoff 적용 (Phase 1/Auto-Surge 에서 35s 터보 / 60s 기본 / +15s 미세 백오프)
+      velocity_interval = int(result.get("next_poll_sec") or BASE_POLL_SEC)
+      if phase == 1:
+        interval = velocity_interval
+        if velocity_interval == TURBO_POLL_SEC:
+          max_ticks = max(max_ticks, int(window_sec // TURBO_POLL_SEC) + 1)
+      else:
+        interval = max(phase_interval, velocity_interval)
       phases.append(phase)
       next_scheduled = scheduled + interval
       if len(tick_offsets) >= max_ticks or next_scheduled > window_sec:
         break
-      print(f"[adaptive] tick {len(tick_offsets)} 완료 — Phase {phase} ({interval}초 간격), "
-            f"다음 점검 t={next_scheduled:.0f}s")
+      print(f"[adaptive] tick {len(tick_offsets)} 완료 — Phase {phase} ({interval}초 간격, "
+            f"idle_streak={result.get('idle_streak', 0)}), 다음 점검 t={next_scheduled:.0f}s")
       scheduled = next_scheduled
 
   statuses = [str(item.get("status")) for item in results]
@@ -1589,18 +1605,17 @@ def _sleep_interruptible(seconds: float, stop_flag: List[bool], sleep_fn: Callab
 
 
 def _daemon_poll_interval(state: Dict[str, Any], now_epoch: float, base_poll_sec: int) -> int:
-  """기본 60초 읽기 폴링을 유지하되, 고쿼터(7,500+) 또는 96시간+ 휴면 구간에는 읽기도 완화한다."""
-  poll = max(30, int(base_poll_sec))
+  """Velocity-Boost(35s/60s) + Idle Micro-Backoff(+15s, 상한 300s) 주기를 반환한다.
+
+  오직 당일 누적 사용량이 DEFAULT_VIRAL_PACE_THRESHOLD(8,200 units) 이상일 때만 최후 쿼터 안전망으로 완충한다.
+  """
+  del base_poll_sec
+  next_sec = int(state.get("next_poll_sec") or BASE_POLL_SEC)
+  next_sec = max(TURBO_POLL_SEC, min(MAX_IDLE_POLL_SEC, next_sec))
   used = int(state.get("units_used") or 0)
-  if used >= 7500:
-    return max(poll, 300)
-  if used >= 6500:
-    return max(poll, 120)
-  age_hours = compute_age_hours(state.get("published_at"), now_epoch)
-  surge = _optional_float(state.get("surge_until_epoch")) or 0.0
-  if age_hours is not None and age_hours >= 96.0 and now_epoch >= surge:
-    return max(poll, 300)
-  return poll
+  if used >= DEFAULT_VIRAL_PACE_THRESHOLD:
+    return max(next_sec, 120)
+  return next_sec
 
 
 def run_local_daemon(
