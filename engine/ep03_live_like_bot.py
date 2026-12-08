@@ -32,11 +32,11 @@
 쿼터 가드:
   - videos.list 1 / thumbnails.set 50 / videos.update 50 units (1:1 동기화 시 100 units)
   - 일일 누적 사용량을 상태 파일(runs/ep03/quota_state.json)에 PT 날짜(America/Los_Angeles, 17:00 KST 초기화) 기준으로 기록하고
-    units_used + 예정 units 가 한도(YT_DAILY_QUOTA_LIMIT, 기본 9,600, 하드 상한 10,000)를 넘으면 호출하지 않는다.
+    units_used + 예정 units 가 한도(YT_DAILY_QUOTA_LIMIT, 기본 9,950, 하드 상한 10,000)를 넘으면 호출하지 않는다.
   - 1:1 원자적 동기화 원칙: 제목과 썸네일은 별도 썸네일 절약/스킵 없이 항상 같은 사이클에 동시 업데이트하며,
     이미지 반영 지연을 줄이기 위해 thumbnails.set (resumable=False) 을 먼저 실행한 직후 videos.update 를 호출한다.
   - last_thumb_likes Self-Healing: 라이브 제목이 이미 '{N}개입니다' 여도 last_thumb_likes != N 이면 즉시 thumbnails.set 보정.
-  - 9,000+ units 구간에서는 최후 쿼터 페이서가 PT 자정 초기화까지 남은 쿼터로 1:1 쓰기 간격(최대 600초)을 보호한다.
+  - 9,200+ units 구간에서는 최후 쿼터 페이서가 PT 자정 초기화까지 남은 쿼터로 1:1 쓰기 간격(최대 240초)을 보호한다.
   - HTTP 403 quotaExceeded 감지 시 오늘 사용량을 10,000 으로 마킹하고 quota_blocked 로 중단한다.
 
 보안:
@@ -88,10 +88,10 @@ COST_VIDEOS_LIST = 1
 COST_VIDEOS_UPDATE = 50
 COST_THUMBNAILS_SET = 50
 HARD_MAX_DAILY_QUOTA = 10000
-DEFAULT_DAILY_QUOTA_LIMIT = 9600
+DEFAULT_DAILY_QUOTA_LIMIT = 9950
 
-# 속도 기반 터보 + 무변화 미세 백오프 + 최후 쿼터 안전망(9,000 units+)
-# 0 ~ 9,000 units 구간에서는 개수 비례 감속 없이 실시간 상승 속도(delta) 기반으로만 주기를 결정한다.
+# 속도 기반 터보 + 무변화 미세 백오프 + 최후 쿼터 안전망(9,200 units+)
+# 0 ~ 9,200 units 구간에서는 개수 비례 감속 없이 실시간 상승 속도(delta) 기반으로만 주기를 결정한다.
 # 제목(videos.update)과 썸네일(thumbnails.set)은 별도 썸네일 절약/스킵 없이 항상 1:1 동시 동기화한다.
 TURBO_POLL_SEC = 20                 # 급상승(delta >= 2): 20초 초고속 터보
 BASE_POLL_SEC = 30                  # 일반 상승(delta == 1) / 초기 대기 기본 주기: 30초
@@ -101,9 +101,9 @@ MAX_IDLE_POLL_SEC = 240             # 무변화 백오프 상한: 240초 (4분)
 DEFAULT_THUMB_CONSERVE_THRESHOLD = HARD_MAX_DAILY_QUOTA  # 레거시 호환용 (1:1 동기화 원칙으로 썸네일 단독 스킵 폐지)
 THUMB_CONSERVE_MIN_DELTA = 5
 THUMB_CONSERVE_RATIO_DIVISOR = 25
-DEFAULT_VIRAL_PACE_THRESHOLD = 9000
+DEFAULT_VIRAL_PACE_THRESHOLD = 9200
 DEFAULT_DAEMON_POLL_SEC = BASE_POLL_SEC
-MAX_PACE_COOLDOWN_SEC = 600
+MAX_PACE_COOLDOWN_SEC = 240
 QUOTA_EXCEEDED_REASONS = frozenset({"quotaExceeded", "dailyLimitExceeded"})
 
 # 적응형 다단계 스케줄러
@@ -801,11 +801,11 @@ def compute_viral_write_pacing(
   like_delta: int = 0,
   adaptive_cooldown: bool = False,
 ) -> Dict[str, Any]:
-  """최후 쿼터 안전망 (당일 누적 사용량 >= viral_threshold, 기본 9,000 units 이상일 때만 작동).
+  """최후 쿼터 안전망 (당일 누적 사용량 >= viral_threshold, 기본 9,200 units 이상일 때만 작동).
 
-  0 ~ 9,000 units 구간에서는 누적 좋아요 개수나 상승 속도와 무관하게 쓰기 지연을 걸지 않아
+  0 ~ 9,200 units 구간에서는 누적 좋아요 개수나 상승 속도와 무관하게 쓰기 지연을 걸지 않아
   Velocity-Boost(20s / 30s) 가 100% 자유롭게 즉시 반영된다.
-  9,000 units 이상 도달 시에만 PT 자정 초기화까지 남은 쿼터로 1:1 원자적 쓰기 간격을 보호한다(최대 600초).
+  9,200 units 이상 도달 시에만 PT 자정 초기화까지 남은 쿼터로 1:1 원자적 쓰기 간격을 보호한다(최대 240초).
   """
   del display_count, like_delta, adaptive_cooldown  # 개수 비례 감속 폐지 (속도 기반 풀가동)
   limit = min(int(quota_limit), HARD_MAX_DAILY_QUOTA)
@@ -968,7 +968,7 @@ def charge_quota(path: Path, state: Dict[str, Any], units: int) -> None:
 
 
 def resolve_quota_limit() -> int:
-  """YT_DAILY_QUOTA_LIMIT 이 명시되면 그 값을(상한 10,000), 미설정이면 DEFAULT_DAILY_QUOTA_LIMIT(9,600) 을 반환한다."""
+  """YT_DAILY_QUOTA_LIMIT 이 명시되면 그 값을(상한 10,000), 미설정이면 DEFAULT_DAILY_QUOTA_LIMIT(9,950) 을 반환한다."""
   raw = os.environ.get("YT_DAILY_QUOTA_LIMIT")
   if raw is not None and raw.strip():
     yt_auth = _import_yt_auth()
@@ -993,7 +993,7 @@ def should_conserve_thumbnail(state: Dict[str, Any], like_count: int, threshold:
 
 
 def resolve_viral_pace_threshold() -> int:
-  """EP03_VIRAL_PACE_THRESHOLD (기본 9,000) 를 읽는다. 0 이상 정수만 허용하고 10,000 으로 상한을 둔다."""
+  """EP03_VIRAL_PACE_THRESHOLD (기본 9,200) 를 읽는다. 0 이상 정수만 허용하고 10,000 으로 상한을 둔다."""
   raw = os.environ.get("EP03_VIRAL_PACE_THRESHOLD", "").strip()
   if not raw:
     return DEFAULT_VIRAL_PACE_THRESHOLD
@@ -1625,7 +1625,7 @@ def _sleep_interruptible(seconds: float, stop_flag: List[bool], sleep_fn: Callab
 def _daemon_poll_interval(state: Dict[str, Any], now_epoch: float, base_poll_sec: int) -> int:
   """Velocity-Boost(20s/30s) + Idle Micro-Backoff(+10s, 상한 240s) 주기를 반환한다.
 
-  오직 당일 누적 사용량이 DEFAULT_VIRAL_PACE_THRESHOLD(9,000 units) 이상일 때만 최후 쿼터 안전망으로 완충한다.
+  오직 당일 누적 사용량이 DEFAULT_VIRAL_PACE_THRESHOLD(9,200 units) 이상일 때만 최후 쿼터 안전망으로 완충한다.
   """
   del base_poll_sec
   next_sec = int(state.get("next_poll_sec") or BASE_POLL_SEC)
