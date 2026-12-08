@@ -50,6 +50,11 @@ from googleapiclient.errors import HttpError
 # 프로젝트 루트 (round-studio/). 이 파일은 engine/ 아래에 있다.
 STUDIO_ROOT = Path(__file__).resolve().parent.parent
 
+# 다중 채널 오작업 방지: 동일 계정에 타 채널(letter friends 등)이 공존하므로 반드시 본 채널만 허용
+EXPECTED_CHANNEL_ID = "UCqcM9K8tC2dUofyH7tdXUtA"
+EXPECTED_CHANNEL_HANDLE = "@theliarkr"
+EXPECTED_CHANNEL_NAME = "더라이어"
+
 # OAuth 범위: 읽기 검증 + 향후 댓글 모더레이션(heldForReview → published)
 # + 메타데이터/썸네일 수정을 단일 동의로 모두 커버한다.
 SCOPES = ["https://www.googleapis.com/auth/youtube.force-ssl"]
@@ -400,11 +405,39 @@ def get_youtube_service(
 # ---------------------------------------------------------------------------
 
 
+def assert_theliar_channel(
+  youtube: Any,
+  expected_channel_id: str = EXPECTED_CHANNEL_ID,
+  part: str = "snippet,contentDetails",
+) -> dict[str, Any]:
+  """인증된 YouTube 채널이 더라이어(UCqcM9K8tC2dUofyH7tdXUtA)인지 하드 검증한다.
+
+  동일 계정에 letter friends 등 타 채널이 연결된 상태에서 오작업이 나지 않도록 불일치 시 즉시 중단한다.
+  """
+  channel_resp = youtube.channels().list(part=part, mine=True).execute()
+  items = channel_resp.get("items", [])
+  if not items:
+    raise RuntimeError(
+      "인증된 계정에서 채널을 찾지 못했습니다. 인증한 계정이 @theliarkr 채널 권한을 가진 채널 전용 비공개 OAuth 계정인지 확인하세요."
+    )
+  channel = items[0]
+  actual_id = channel.get("id")
+  if actual_id != expected_channel_id:
+    snippet = channel.get("snippet", {})
+    actual_title = snippet.get("title") or "?"
+    actual_handle = snippet.get("customUrl") or "?"
+    raise RuntimeError(
+      f"채널 불일치로 즉시 중단합니다: 현재={actual_id} ({actual_title} / {actual_handle}), "
+      f"필수={expected_channel_id} ({EXPECTED_CHANNEL_NAME} {EXPECTED_CHANNEL_HANDLE})"
+    )
+  return channel
+
+
 def verify_channel_readonly(youtube: Any, max_videos: int = DEFAULT_RECENT_VIDEOS) -> dict[str, Any]:
   """읽기 전용으로 채널 상태를 확인한다. 최대 ESTIMATED_CHECK_UNITS(3 units)만 사용한다.
 
   호출 순서 (search.list 는 100 units 이므로 절대 호출하지 않는다):
-    1) channels.list(mine=True)            ~1 unit  채널 정보 + uploads 플레이리스트 ID
+    1) channels.list(mine=True)            ~1 unit  더라이어 채널 ID 검증 + 통계/uploads ID
     2) playlistItems.list(uploads)         ~1 unit  최근 업로드 영상 ID 수집
     3) videos.list(id=...)                 ~1 unit  영상 제목/조회수/좋아요/댓글수
 
@@ -419,15 +452,9 @@ def verify_channel_readonly(youtube: Any, max_videos: int = DEFAULT_RECENT_VIDEO
 
   units_used = 0
 
-  # 1) 채널 정보 (1 unit)
-  channel_resp = youtube.channels().list(part="snippet,statistics,contentDetails", mine=True).execute()
+  # 1) 채널 정보 + UCqcM9K8tC2dUofyH7tdXUtA 하드 검증 (1 unit)
+  channel = assert_theliar_channel(youtube, part="snippet,statistics,contentDetails")
   units_used += 1
-  items = channel_resp.get("items", [])
-  if not items:
-    raise RuntimeError(
-      "인증된 계정에서 채널을 찾지 못했습니다. 인증한 계정이 @theliarkr 채널 권한을 가진 채널 전용 비공개 OAuth 계정인지 확인하세요."
-    )
-  channel = items[0]
   snippet = channel.get("snippet", {})
   statistics = channel.get("statistics", {})
   uploads_id = channel.get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads")
@@ -471,13 +498,14 @@ def verify_channel_readonly(youtube: Any, max_videos: int = DEFAULT_RECENT_VIDEO
         )
 
   return {
+    "channel_id": channel.get("id"),
     "title": snippet.get("title"),
     "customUrl": snippet.get("customUrl"),
     "subscriberCount": _to_int(statistics.get("subscriberCount")),  # 비공개/미제공 시 None
     "viewCount": _to_int(statistics.get("viewCount")),
     "videoCount": _to_int(statistics.get("videoCount")),
     "uploads_playlist_id": uploads_id,
-    "channel_count": len(items),
+    "channel_count": 1,
     "estimated_quota_units": units_used,
     "daily_quota_limit": limit,
     "recent_videos": recent_videos,
@@ -581,6 +609,7 @@ def run_check(interactive: bool) -> int:
 
   subscribers = summary["subscriberCount"]
   print("[check] 읽기 전용 검증 완료")
+  print(f"  채널 ID: {summary['channel_id']}")
   print(f"  채널 제목: {summary['title']}")
   print(f"  핸들(customUrl): {summary['customUrl']}")
   print(f"  구독자: {subscribers if subscribers is not None else '비공개 또는 미제공'}")
