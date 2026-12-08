@@ -135,64 +135,55 @@ VIDEO_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{11}$")
 # 제목에 넣으면 안 되는 제어 문자 (개행 포함)
 CONTROL_CHARS_PATTERN = re.compile(r"[\x00-\x1f\x7f-\x9f  ]")
 
-# --- 썸네일 사양 (v3-B Raw 2026 Shorts Heart UI) ---
+# --- 썸네일 사양 (v4 C안: 글씨 0% 초고대비 1.35x 확대 + 굵은 #FF0000 마커, 하단 제목 보호) ---
 CANVAS_SIZE = (1080, 1920)
 JPEG_MAX_BYTES = 1_500_000
-JPEG_QUALITY_STEPS = (92, 88, 84, 80, 76, 72)  # 92 → 88 → 84 → 80 (76/72 는 최후 안전망)
+JPEG_QUALITY_STEPS = (94, 90, 86, 82, 76, 72)  # 94 → 90 → 86 → 82 (76/72 는 최후 안전망)
 
-COLOR_BG = (0x0E, 0x0E, 0x0F)              # YouTube 다크 모드 기본 배경
-COLOR_BG_GLOW = (0x17, 0x17, 0x19)         # 중앙 앰비언트 글로우
-COLOR_LIKE_BUTTON = (0x2A, 0x2A, 0x2C)     # 좋아요 원형 버튼
+COLOR_BG = (4, 4, 5)                        # 초고대비 딥 다크 배경 (#040405)
+COLOR_BG_GLOW = (23, 23, 29)                # 중앙 앰비언트 글로우 (#17171D)
+COLOR_LIKE_BUTTON = (54, 54, 61)            # 고대비 좋아요 원형 버튼 (#36363D)
 COLOR_WHITE = (0xFF, 0xFF, 0xFF)
-COLOR_COMMENT_BUTTON = (0x18, 0x18, 0x1A)  # 흐린 댓글 원형 버튼
-COLOR_COMMENT_ICON = (0x46, 0x46, 0x48)    # 흐린 말풍선 아이콘
-COLOR_COMMENT_LABEL = (0x6C, 0x6C, 0x70)   # 흐린 '댓글' 라벨
-COLOR_MARKER = (0xE0, 0x10, 0x18)          # 손그림 빨간 마커
+COLOR_MARKER = (255, 0, 0)                  # 시뻘건 손그림 빨간 마커 (#FF0000)
 
 # 배경 글로우 / 노이즈
-GLOW_CENTER = (540, 920)
-GLOW_RADIUS = (660, 1000)  # 1x 픽셀 기준 타원 반경 (가장자리에서 #0E0E0F 로 자연스럽게 소멸)
+GLOW_CENTER = (540, 800)
+GLOW_RADIUS = (650, 900)  # 1x 픽셀 기준 타원 반경 (가장자리에서 #040405 로 자연스럽게 소멸)
 GLOW_LOW_RES = (135, 240)
-NOISE_AMPLITUDE = 3        # ±3 단색 그레인
+NOISE_AMPLITUDE = 2        # ±2 단색 그레인
 NOISE_PATCH = (270, 480)
 GRAIN_SEED = 20260303      # 결정적 그레인 (같은 입력 → 같은 출력)
 
-# 좋아요 버튼 + 하트 (4x 슈퍼샘플)
+# 좋아요 버튼 + 하트 (1.35x 확대, 4x 슈퍼샘플)
 SUPERSAMPLE = 4
-LIKE_BUTTON_CENTER = (540, 855)
-LIKE_BUTTON_RADIUS = 165
-HEART_WIDTH = 142.0         # 24×24 Material 하트(가로 20 단위) → 7.1 배율, 세로 ≈130px
-HEART_CENTER = (540.0, 859.0)  # 잉크 영역(x≈469..611, y≈794..924) 중심
+LIKE_BUTTON_SCALE = 1.35
+LIKE_BUTTON_CENTER = (540, 695)
+LIKE_BUTTON_RADIUS = round(165 * LIKE_BUTTON_SCALE)   # 223
+HEART_WIDTH = 142.0 * LIKE_BUTTON_SCALE               # 191.7
+HEART_CENTER = (540.0, 695.0 + 5.0 * LIKE_BUTTON_SCALE)  # (540.0, 701.75)
 HEART_SAMPLES_PER_CURVE = 48
 
-# 좋아요 수 숫자
-COUNT_CENTER = (540, 1102)
-COUNT_MAX_WIDTH = 420
-COUNT_MIN_SIZE = 56
+# 좋아요 수 숫자 (초대형)
+COUNT_CENTER = (540, 1058)
+COUNT_BASE_SIZE = 248
+COUNT_MAX_WIDTH = 500
+COUNT_MIN_SIZE = 64
 COUNT_SIZE_STEP = 4
 
-# 흐린 댓글 버튼 (싫어요 버튼 없음)
-COMMENT_BUTTON_CENTER = (540, 1545)
-COMMENT_BUTTON_RADIUS = 145
-COMMENT_BUBBLE_SIZE = (134, 112)
-COMMENT_BUBBLE_TAIL = 24
-COMMENT_LABEL_TEXT = "댓글"
-COMMENT_LABEL_SIZE = 56
-COMMENT_LABEL_TOP = 1716
-
-# 손그림 빨간 마커 원 + 화살표 (2x 슈퍼샘플)
+# 손그림 빨간 마커 원 + 화살표 (2x 슈퍼샘플, 훨씬 굵고 강렬한 #FF0000)
 MARKER_SUPERSAMPLE = 2
-MARKER_CENTER = (540.0, 946.0)
-MARKER_RADII = (290.0, 326.0)
-MARKER_START_DEG = -14.0    # 오른쪽 약간 위에서 시작
-MARKER_SWEEP_DEG = 375.0    # 15° 겹쳐 그리는 자연스러운 오버드로
+MARKER_CENTER = (540.0, 822.0)
+MARKER_RADII = (378.0, 415.0)
+MARKER_START_DEG = -16.0    # 오른쪽 약간 위에서 시작
+MARKER_SWEEP_DEG = 378.0    # 18° 겹쳐 그리는 자연스러운 오버드로
 MARKER_TILT_DEG = -3.0
-MARKER_STROKE_RANGE = (18.0, 22.0)
-ARROW_TAIL = (195.0, 1408.0)
-ARROW_TIP = (368.0, 1246.0)
-ARROW_WINGS = ((294.0, 1255.0), (358.0, 1320.0))
-ARROW_STROKE = 18.0
-ARROW_BOW = 10.0            # 화살대 곡률 (수직 오프셋 px)
+MARKER_STROKE_RANGE = (29.0, 35.0)
+ARROW_TAIL = (135.0, 1415.0)
+ARROW_TIP = (318.0, 1235.0)
+ARROW_STROKE = 29.0
+ARROW_BOW = 13.0            # 화살대 곡률 (수직 오프셋 px)
+ARROW_WING_LEN = 86.0
+ARROW_WING_DEG = 38.0
 
 FONT_BOLD = "Pretendard-Bold.otf"
 FONT_BLACK = "Pretendard-Black.otf"
@@ -264,22 +255,19 @@ def _draw_text_ink_at(
 
 
 def count_tier_font_size(like_count: int) -> int:
-  """자릿수 티어별 기본 글자 크기 (1–3자리 162 / 4자리 138 / 5–6자리 116 / 7자리+ 94)."""
+  """자릿수 티어별 기본 글자 크기 (1–3자리 248 / 4자리 211 / 5–6자리 179 / 7자리+ 144)."""
   digits = len(str(int(like_count)))
   if digits <= 3:
-    return 162
+    return COUNT_BASE_SIZE
   if digits == 4:
-    return 138
+    return round(COUNT_BASE_SIZE * 0.85)
   if digits <= 6:
-    return 116
-  return 94
+    return round(COUNT_BASE_SIZE * 0.72)
+  return round(COUNT_BASE_SIZE * 0.58)
 
 
 def fit_count_font(like_count: int) -> Tuple[ImageFont.FreeTypeFont, int]:
-  """티어 크기에서 시작해 잉크 폭이 420px 이하가 될 때까지 4px 씩 줄인다 (최소 56px).
-
-  숫자가 빨간 마커 원 안쪽을 절대 벗어나지 않도록 보장한다.
-  """
+  """티어 크기에서 시작해 잉크 폭이 COUNT_MAX_WIDTH(500px) 이하가 될 때까지 4px 씩 줄인다."""
   text = f"{like_count:,}"
   scratch = ImageDraw.Draw(Image.new("L", (1, 1)))
   size = count_tier_font_size(like_count)
@@ -312,7 +300,7 @@ def _ambient_background() -> Image.Image:
     ny = ((y + 0.5) * scale_y - GLOW_CENTER[1]) / GLOW_RADIUS[1]
     for x in range(low_w):
       nx = ((x + 0.5) * scale_x - GLOW_CENTER[0]) / GLOW_RADIUS[0]
-      glow = (1.0 - _smoothstep(math.sqrt(nx * nx + ny * ny))) ** 1.6
+      glow = (1.0 - _smoothstep(math.sqrt(nx * nx + ny * ny))) ** 1.65
       pixels.append(tuple(round(e + (c - e) * glow) for e, c in zip(COLOR_BG, COLOR_BG_GLOW)))
   low = Image.new("RGB", (low_w, low_h))
   low.putdata(pixels)
@@ -412,52 +400,15 @@ def _box(to_tile: Callable[[float, float], Point], x0: float, y0: float, x1: flo
 
 
 def _draw_like_button(canvas: Image.Image) -> None:
-  """좋아요 원형 버튼(#2A2A2C) + 순백 Material 하트."""
+  """고대비 좋아요 원형 버튼(#36363D) + 순백 Material 하트 (1.35x 확대)."""
   cx, cy = LIKE_BUTTON_CENTER
   r = LIKE_BUTTON_RADIUS
-  pad = 4
+  pad = 8
   heart = heart_polygon()
 
   def painter(draw: ImageDraw.ImageDraw, to_tile: Callable[[float, float], Point]) -> None:
     draw.ellipse(_box(to_tile, cx - r, cy - r, cx + r, cy + r), fill=COLOR_LIKE_BUTTON + (255,))
     draw.polygon([to_tile(x, y) for x, y in heart], fill=COLOR_WHITE + (255,))
-
-  _paste_supersampled(canvas, (cx - r - pad, cy - r - pad), (2 * (r + pad), 2 * (r + pad)), painter)
-
-
-def _draw_comment_button(canvas: Image.Image) -> None:
-  """흐린 댓글 원형 버튼 + 오른쪽 아래 꼬리 말풍선 + 텍스트 두 줄 컷아웃."""
-  cx, cy = COMMENT_BUTTON_CENTER
-  r = COMMENT_BUTTON_RADIUS
-  pad = 4
-  body_w, body_h = COMMENT_BUBBLE_SIZE
-  tail = COMMENT_BUBBLE_TAIL
-  left, right = cx - body_w / 2, cx + body_w / 2
-  top = cy - (body_h + tail) / 2
-  bottom = top + body_h
-  icon = COLOR_COMMENT_ICON + (255,)
-  cutout = COLOR_COMMENT_BUTTON + (255,)
-  bar_h = 10.0
-  bar_left = left + 26
-  upper_y = top + body_h / 2 - 11
-  lower_y = top + body_h / 2 + 11
-
-  def painter(draw: ImageDraw.ImageDraw, to_tile: Callable[[float, float], Point]) -> None:
-    ss = SUPERSAMPLE
-    draw.ellipse(_box(to_tile, cx - r, cy - r, cx + r, cy + r), fill=cutout)
-    # 말풍선 본체 (둥근 사각형) + 오른쪽 아래 각진 모서리 + 아래로 내려가는 삼각 꼬리
-    draw.rounded_rectangle(_box(to_tile, left, top, right, bottom), radius=16 * ss, fill=icon)
-    draw.rectangle(_box(to_tile, right - 22, bottom - 22, right, bottom), fill=icon)
-    draw.polygon(
-      [to_tile(right - 36, bottom - 1), to_tile(right, bottom - 1), to_tile(right, bottom + tail)], fill=icon
-    )
-    # 댓글 텍스트 두 줄 (위: 넓게, 아래: 짧게)
-    draw.rounded_rectangle(
-      _box(to_tile, bar_left, upper_y - bar_h / 2, right - 26, upper_y + bar_h / 2), radius=bar_h / 2 * ss, fill=cutout
-    )
-    draw.rounded_rectangle(
-      _box(to_tile, bar_left, lower_y - bar_h / 2, right - 52, lower_y + bar_h / 2), radius=bar_h / 2 * ss, fill=cutout
-    )
 
   _paste_supersampled(canvas, (cx - r - pad, cy - r - pad), (2 * (r + pad), 2 * (r + pad)), painter)
 
@@ -471,7 +422,7 @@ StrokePoint = Tuple[float, float, float]  # (x, y, 1x 기준 획 굵기)
 
 
 def marker_circle_path() -> List[StrokePoint]:
-  """저주파 흔들림 + 375° 오버드로 + 18–22px 굵기 변조가 들어간 결정적 손그림 원 경로."""
+  """저주파 흔들림 + 378° 오버드로 + 29–35px 굵기 변조가 들어간 결정적 손그림 원 경로."""
   cx, cy = MARKER_CENTER
   rx, ry = MARKER_RADII
   tilt = math.radians(MARKER_TILT_DEG)
@@ -479,21 +430,20 @@ def marker_circle_path() -> List[StrokePoint]:
   w_min, w_max = MARKER_STROKE_RANGE
   w_mid, w_amp = (w_min + w_max) / 2, (w_max - w_min) / 2
 
-  # 1x 기준 약 0.8px 간격으로 촘촘하게 스탬프 (각도 기준 ≈0.15°)
   approx_len = math.pi * (rx + ry) * (MARKER_SWEEP_DEG / 360.0)
-  steps = max(720, int(approx_len / 0.8))
+  steps = max(840, int(approx_len / 0.7))
   points: List[StrokePoint] = []
   for i in range(steps + 1):
     t = i / steps
     theta = math.radians(MARKER_START_DEG + MARKER_SWEEP_DEG * t)
-    theta += 0.018 * math.sin(3 * theta + 1.3)  # 접선 방향 흔들림
+    theta += 0.017 * math.sin(3 * theta + 1.3)  # 접선 방향 흔들림
     wobble = (
       1.0
       + 0.022 * math.sin(2 * theta + 0.6)
       + 0.011 * math.sin(3 * theta + 2.1)
       + 0.006 * math.sin(5 * theta + 0.9)
     )
-    drift = -6.0 + 14.0 * t  # 끝 획이 시작 획 바깥으로 살짝 비켜 겹치는 자연스러운 오버드로
+    drift = -7.0 + 16.0 * t  # 끝 획이 시작 획 바깥으로 살짝 비켜 겹치는 자연스러운 오버드로
     ex = (rx * wobble + drift) * math.cos(theta)
     ey = (ry * wobble + drift) * math.sin(theta)
     x = cx + ex * cos_t - ey * sin_t
@@ -503,7 +453,7 @@ def marker_circle_path() -> List[StrokePoint]:
   return points
 
 
-def _sample_line(p0: Point, p1: Point, width: float, spacing: float = 0.8) -> List[StrokePoint]:
+def _sample_line(p0: Point, p1: Point, width: float, spacing: float = 0.7) -> List[StrokePoint]:
   length = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
   steps = max(2, int(length / spacing))
   return [
@@ -515,10 +465,9 @@ def marker_arrow_path() -> List[StrokePoint]:
   """살짝 휜 화살대(2차 베지어) + 열린 V 자 화살촉 경로."""
   (x0, y0), (x1, y1) = ARROW_TAIL, ARROW_TIP
   length = math.hypot(x1 - x0, y1 - y0)
-  # 진행 방향의 수직 벡터로 제어점을 밀어 손으로 그은 듯한 곡률
   nx, ny = -(y1 - y0) / length, (x1 - x0) / length
   ctrl = ((x0 + x1) / 2 + nx * ARROW_BOW, (y0 + y1) / 2 + ny * ARROW_BOW)
-  steps = max(2, int(length / 0.8))
+  steps = max(2, int(length / 0.7))
   points: List[StrokePoint] = []
   for i in range(steps + 1):
     t = i / steps
@@ -526,7 +475,14 @@ def marker_arrow_path() -> List[StrokePoint]:
     px = u * u * x0 + 2 * u * t * ctrl[0] + t * t * x1
     py = u * u * y0 + 2 * u * t * ctrl[1] + t * t * y1
     points.append((px, py, ARROW_STROKE))
-  for wing in ARROW_WINGS:
+
+  tan_x, tan_y = x1 - ctrl[0], y1 - ctrl[1]
+  tlen = math.hypot(tan_x, tan_y)
+  ux, uy = tan_x / tlen, tan_y / tlen
+  back_angle = math.atan2(-uy, -ux)
+  for sign in (-1.0, 1.0):
+    ang = back_angle + sign * math.radians(ARROW_WING_DEG)
+    wing = (x1 + ARROW_WING_LEN * math.cos(ang), y1 + ARROW_WING_LEN * math.sin(ang))
     points.extend(_sample_line(ARROW_TIP, wing, ARROW_STROKE))
   return points
 
@@ -551,7 +507,7 @@ def _draw_marker_overlay(canvas: Image.Image) -> None:
 
 
 def _encode_jpeg(image: Image.Image) -> bytes:
-  """quality 92 부터 단계적으로 낮춰 1.5MB 미만이 되는 첫 결과를 반환한다."""
+  """quality 94 부터 단계적으로 낮춰 1.5MB 미만이 되는 첫 결과를 반환한다."""
   for quality in JPEG_QUALITY_STEPS:
     buffer = io.BytesIO()
     image.save(buffer, format="JPEG", quality=quality, optimize=True, progressive=True)
@@ -562,20 +518,20 @@ def _encode_jpeg(image: Image.Image) -> bytes:
 
 
 def build_like_thumbnail_image(like_count: int) -> Image.Image:
-  """v3-B Raw 2026 Shorts Heart UI 1080×1920 RGB 이미지를 만든다.
+  """v4 C안 초고대비 1.35x 확대 Shorts Heart UI 1080×1920 RGB 이미지를 만든다.
 
-  홍보 문구 0, 레터박스 0, 감시 브래킷 0, 싫어요 버튼 0 — 실제 쇼츠 화면 캡처처럼 보이도록 한다.
+  글씨 0%, 흐린 하단 댓글 아이콘 0%(y=1480~1920 유튜브 제목 오버레이 보호), 1.35x 하트 + 초대형 숫자 + #FF0000 굵은 마커.
   """
   if isinstance(like_count, bool) or not isinstance(like_count, int) or like_count < 0:
     raise ValueError("like_count 는 0 이상의 정수여야 합니다.")
 
-  # 1) 배경: 다크 모드 #0E0E0F + 중앙 앰비언트 글로우 + ±3 스크린 노이즈
+  # 1) 배경: 초고대비 다크 #040405 + 중앙 앰비언트 글로우 + ±2 스크린 노이즈
   canvas = _render_background()
 
-  # 2) 좋아요 원형 버튼 + 하트 (4x 슈퍼샘플)
+  # 2) 좋아요 원형 버튼 + 하트 (1.35x 확대, 4x 슈퍼샘플)
   _draw_like_button(canvas)
 
-  # 3) 실시간 좋아요 수 (숫자 + 쉼표만, 자릿수 티어 + 420px 안전 클램프)
+  # 3) 실시간 좋아요 수 (초대형 숫자 + 쉼표만, 자릿수 티어 + 500px 안전 클램프)
   draw = ImageDraw.Draw(canvas)
   count_text = f"{like_count:,}"
   count_font, _ = fit_count_font(like_count)
@@ -584,21 +540,7 @@ def build_like_thumbnail_image(like_count: int) -> Image.Image:
     draw, COUNT_CENTER[0] - count_w / 2, COUNT_CENTER[1] - count_h / 2, count_text, count_font, COLOR_WHITE
   )
 
-  # 4) 흐린 댓글 버튼 (4x 슈퍼샘플) + '댓글' 라벨
-  _draw_comment_button(canvas)
-  draw = ImageDraw.Draw(canvas)
-  label_font = load_pretendard_font(COMMENT_LABEL_SIZE, FONT_MEDIUM)
-  _, _, label_w, _ = _text_box(draw, COMMENT_LABEL_TEXT, label_font)
-  _draw_text_ink_at(
-    draw,
-    COMMENT_BUTTON_CENTER[0] - label_w / 2,
-    COMMENT_LABEL_TOP,
-    COMMENT_LABEL_TEXT,
-    label_font,
-    COLOR_COMMENT_LABEL,
-  )
-
-  # 5) 손그림 빨간 마커 원 + 화살표 (2x 슈퍼샘플)
+  # 4) 손그림 빨간 마커 원 + 화살표 (2x 슈퍼샘플, 하단 y=1480~1920 비움)
   _draw_marker_overlay(canvas)
   return canvas
 
