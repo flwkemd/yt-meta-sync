@@ -92,10 +92,11 @@ DEFAULT_DAILY_QUOTA_LIMIT = 9000
 
 # 속도 기반 터보 + 무변화 미세 백오프 + 최후 쿼터 안전망(8,200 units+)
 # 0 ~ 8,200 units 구간에서는 개수 비례 감속 없이 실시간 상승 속도(delta) 기반으로만 주기를 결정한다.
-TURBO_POLL_SEC = 35                 # 급상승(delta >= 2): 35초 초고속 터보
-BASE_POLL_SEC = 60                  # 일반 상승(delta == 1) / 기본 기준 주기: 60초
-IDLE_BACKOFF_STEP_SEC = 15          # 무변화(delta == 0) 시 +15초씩 미세 증가
-MAX_IDLE_POLL_SEC = 300             # 무변화 백오프 상한: 300초 (5분)
+TURBO_POLL_SEC = 20                 # 급상승(delta >= 2): 20초 초고속 터보
+BASE_POLL_SEC = 30                  # 일반 상승(delta == 1) / 초기 대기 기본 주기: 30초
+IDLE_GRACE_STREAK = 4               # 무변화(delta == 0) 첫 4회(~2분)는 30초 그대로 유지
+IDLE_BACKOFF_STEP_SEC = 10          # 5회차부터 무변화 시 +10초씩 미세 증가
+MAX_IDLE_POLL_SEC = 240             # 무변화 백오프 상한: 240초 (4분)
 DEFAULT_THUMB_CONSERVE_THRESHOLD = 8200
 THUMB_CONSERVE_MIN_DELTA = 5
 THUMB_CONSERVE_RATIO_DIVISOR = 25
@@ -753,11 +754,11 @@ def compute_velocity_poll_sec(
   """실시간 상승 속도(Velocity-Boost) + 무변화 미세 백오프(Idle Micro-Backoff) 주기를 계산한다.
 
   반환: (new_idle_streak, next_poll_sec)
-  - 첫 점검(has_prev=False)        : (0, 60s)
-  - 급상승(|delta| >= 2)            : (0, 35s) — 물 들어올 때 초고속 터보 가속
-  - 일반 상승(|delta| == 1)         : (0, 60s) — 1분 고속 유지
-  - 무변화(delta == 0)              : (streak+1, min(300s, 60s + 15s * (streak+1)))
-                                      → 75s, 90s, 105s, 120s ... 300s
+  - 첫 점검(has_prev=False)        : (0, 30s)
+  - 급상승(|delta| >= 2)            : (0, 20s) — 물 들어올 때 초고속 터보 가속
+  - 일반 상승(|delta| == 1)         : (0, 30s) — 30초 초고속 유지
+  - 무변화(delta == 0)              : 첫 4회(~2분)는 30s 유지 후 5회차부터 +10s씩 증가
+                                      → 30s×4 → 40s, 50s, 60s ... 상한 240s
   """
   if not has_prev:
     return 0, BASE_POLL_SEC
@@ -767,7 +768,9 @@ def compute_velocity_poll_sec(
   if abs_delta == 1:
     return 0, BASE_POLL_SEC
   new_streak = max(0, int(idle_streak)) + 1
-  next_sec = min(MAX_IDLE_POLL_SEC, BASE_POLL_SEC + IDLE_BACKOFF_STEP_SEC * new_streak)
+  if new_streak <= IDLE_GRACE_STREAK:
+    return new_streak, BASE_POLL_SEC
+  next_sec = min(MAX_IDLE_POLL_SEC, BASE_POLL_SEC + IDLE_BACKOFF_STEP_SEC * (new_streak - IDLE_GRACE_STREAK))
   return new_streak, next_sec
 
 
@@ -812,7 +815,7 @@ def compute_viral_write_pacing(
 
   remaining_writes = max(1, headroom // COST_VIDEOS_UPDATE)
   raw_interval = seconds_left / remaining_writes
-  min_interval = 0 if raw_interval <= 35.0 else min(MAX_PACE_COOLDOWN_SEC, int(math.ceil(raw_interval)))
+  min_interval = 0 if raw_interval <= 20.0 else min(MAX_PACE_COOLDOWN_SEC, int(math.ceil(raw_interval)))
   result["remaining_writes"] = remaining_writes
   result["min_write_interval_sec"] = min_interval
 
@@ -1564,12 +1567,11 @@ def run_adaptive_loop(
       phase, phase_interval, max_ticks = determine_adaptive_phase(
         age_hours, now, _optional_float(state.get("surge_until_epoch")) or 0.0
       )
-      # Velocity-Boost & Idle Micro-Backoff 적용 (Phase 1/Auto-Surge 에서 35s 터보 / 60s 기본 / +15s 미세 백오프)
+      # Velocity-Boost & Idle Micro-Backoff 적용 (Phase 1/Auto-Surge 에서 20s 터보 / 30s 기본 / 4회 후 +10s)
       velocity_interval = int(result.get("next_poll_sec") or BASE_POLL_SEC)
       if phase == 1:
         interval = velocity_interval
-        if velocity_interval == TURBO_POLL_SEC:
-          max_ticks = max(max_ticks, int(window_sec // TURBO_POLL_SEC) + 1)
+        max_ticks = max(max_ticks, int(window_sec // TURBO_POLL_SEC) + 1)
       else:
         interval = max(phase_interval, velocity_interval)
       phases.append(phase)
@@ -1824,7 +1826,7 @@ def main(argv: Optional[list] = None) -> int:
         state_path=state_path,
         thumb_conserve_threshold=resolve_thumb_conserve_threshold(),
         viral_pace_threshold=resolve_viral_pace_threshold(),
-        poll_sec=max(30, int(args.poll_sec)),
+        poll_sec=max(20, int(args.poll_sec)),
       )
     except (HttpError, GoogleAuthError, RuntimeError, ValueError, OSError) as exc:
       print(f"[실패] 데몬 시작 오류: {type(exc).__name__}")
