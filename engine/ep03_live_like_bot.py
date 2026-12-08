@@ -30,14 +30,13 @@
   - Auto-Surge: 직전 점검 대비 |좋아요 변화| >= 2 이면 30분 동안 Phase 1 로 승격 (현재 실행에도 즉시 반영)
 
 쿼터 가드:
-  - videos.list 1 / videos.update 50 / thumbnails.set 50 units
-  - 일일 누적 사용량을 상태 파일(runs/ep03/quota_state.json)에 PT 날짜 기준으로 기록하고
-    units_used + 예정 units 가 한도(YT_DAILY_QUOTA_LIMIT, 기본 9,000, 하드 상한 10,000)를 넘으면 호출하지 않는다.
-  - 3단계 스마트 바이럴 쿼터 페이서 (PT 자정 = 17:00 KST 초기화):
-      Tier 1 (사용량 <= 3,000)        : +1 변화에도 제목 + 썸네일 즉시 갱신
-      Tier 2 (3,000 < 사용량 <= 5,500): 직전 썸네일 대비 변화폭 < max(5, 좋아요 // 25) 이면 썸네일 생략
-      Tier 3 (사용량 > 5,500)         : PT 자정까지 남은 쿼터로 쓰기 간격(최대 600초)을 계산해 제목이
-                                        자정 전에 멈추지 않도록 write_cooldown 으로 쓰기를 분산
+  - videos.list 1 / thumbnails.set 50 / videos.update 50 units (1:1 동기화 시 100 units)
+  - 일일 누적 사용량을 상태 파일(runs/ep03/quota_state.json)에 PT 날짜(America/Los_Angeles, 17:00 KST 초기화) 기준으로 기록하고
+    units_used + 예정 units 가 한도(YT_DAILY_QUOTA_LIMIT, 기본 9,600, 하드 상한 10,000)를 넘으면 호출하지 않는다.
+  - 1:1 원자적 동기화 원칙: 제목과 썸네일은 별도 썸네일 절약/스킵 없이 항상 같은 사이클에 동시 업데이트하며,
+    이미지 반영 지연을 줄이기 위해 thumbnails.set (resumable=False) 을 먼저 실행한 직후 videos.update 를 호출한다.
+  - last_thumb_likes Self-Healing: 라이브 제목이 이미 '{N}개입니다' 여도 last_thumb_likes != N 이면 즉시 thumbnails.set 보정.
+  - 9,000+ units 구간에서는 최후 쿼터 페이서가 PT 자정 초기화까지 남은 쿼터로 1:1 쓰기 간격(최대 600초)을 보호한다.
   - HTTP 403 quotaExceeded 감지 시 오늘 사용량을 10,000 으로 마킹하고 quota_blocked 로 중단한다.
 
 보안:
@@ -80,6 +79,7 @@ ENGINE_DIR = Path(__file__).resolve().parent
 STUDIO_ROOT = ENGINE_DIR.parent
 FONT_DIR = STUDIO_ROOT / "video/public/fonts"
 
+EXPECTED_CHANNEL_ID = "UCqcM9K8tC2dUofyH7tdXUtA"
 DEFAULT_TITLE_TEMPLATE = "이 영상의 좋아요는 {like_count:,}개입니다. #shorts"
 MAX_TITLE_LENGTH = 100
 MIN_DISPLAY_LIKES = 1               # 콜드스타트 하한선: likeCount=0 이어도 1개 / ♥ 1 유지
@@ -88,19 +88,20 @@ COST_VIDEOS_LIST = 1
 COST_VIDEOS_UPDATE = 50
 COST_THUMBNAILS_SET = 50
 HARD_MAX_DAILY_QUOTA = 10000
-DEFAULT_DAILY_QUOTA_LIMIT = 9000
+DEFAULT_DAILY_QUOTA_LIMIT = 9600
 
-# 속도 기반 터보 + 무변화 미세 백오프 + 최후 쿼터 안전망(8,200 units+)
-# 0 ~ 8,200 units 구간에서는 개수 비례 감속 없이 실시간 상승 속도(delta) 기반으로만 주기를 결정한다.
+# 속도 기반 터보 + 무변화 미세 백오프 + 최후 쿼터 안전망(9,000 units+)
+# 0 ~ 9,000 units 구간에서는 개수 비례 감속 없이 실시간 상승 속도(delta) 기반으로만 주기를 결정한다.
+# 제목(videos.update)과 썸네일(thumbnails.set)은 별도 썸네일 절약/스킵 없이 항상 1:1 동시 동기화한다.
 TURBO_POLL_SEC = 20                 # 급상승(delta >= 2): 20초 초고속 터보
 BASE_POLL_SEC = 30                  # 일반 상승(delta == 1) / 초기 대기 기본 주기: 30초
 IDLE_GRACE_STREAK = 4               # 무변화(delta == 0) 첫 4회(~2분)는 30초 그대로 유지
 IDLE_BACKOFF_STEP_SEC = 10          # 5회차부터 무변화 시 +10초씩 미세 증가
 MAX_IDLE_POLL_SEC = 240             # 무변화 백오프 상한: 240초 (4분)
-DEFAULT_THUMB_CONSERVE_THRESHOLD = 8200
+DEFAULT_THUMB_CONSERVE_THRESHOLD = HARD_MAX_DAILY_QUOTA  # 레거시 호환용 (1:1 동기화 원칙으로 썸네일 단독 스킵 폐지)
 THUMB_CONSERVE_MIN_DELTA = 5
 THUMB_CONSERVE_RATIO_DIVISOR = 25
-DEFAULT_VIRAL_PACE_THRESHOLD = 8200
+DEFAULT_VIRAL_PACE_THRESHOLD = 9000
 DEFAULT_DAEMON_POLL_SEC = BASE_POLL_SEC
 MAX_PACE_COOLDOWN_SEC = 600
 QUOTA_EXCEEDED_REASONS = frozenset({"quotaExceeded", "dailyLimitExceeded"})
@@ -122,7 +123,8 @@ ADAPTIVE_PHASES: Dict[int, Tuple[int, int, int]] = {
 # 영상이 바뀌면 초기화하는 영상별 추적 필드 (date / units_used 는 유지)
 VIDEO_TRACKING_DEFAULTS: Dict[str, Any] = {
   "last_like_count": None,
-  "last_thumb_like_count": None,  # thumbnails.set 성공 시에만 갱신
+  "last_thumb_likes": None,       # thumbnails.set 성공 시에만 갱신 (Self-Healing 원장)
+  "last_thumb_like_count": None,  # 하위 호환 미러 (last_thumb_likes 와 동일값 유지)
   "last_title": None,
   "last_video_id": None,
   "published_at": None,
@@ -137,7 +139,8 @@ VIDEO_TRACKING_DEFAULTS: Dict[str, Any] = {
 
 LOCK_PATH = Path(tempfile.gettempdir()) / "theliar_ep03_live_like.lock"
 DEFAULT_QUOTA_STATE_REL = "runs/ep03/quota_state.json"
-QUOTA_TIMEZONE = "America/Los_Angeles"  # YouTube 쿼터는 태평양 시간 자정에 초기화
+QUOTA_TIMEZONE = "America/Los_Angeles"  # YouTube 쿼터는 태평양 시간 자정에 초기화 (17:00 KST / DST 16:00 KST)
+KST_TIMEZONE = timezone(timedelta(hours=9))
 
 # YouTube 영상 ID 형식 (11자, URL-safe base64 문자)
 VIDEO_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -149,7 +152,7 @@ TITLE_COUNT_PATTERN = re.compile(r"(?:^|[^\d,])(\d[\d,]*)개입니다")
 # --- 썸네일 사양 (v4 C안: 글씨 0% 초고대비 1.35x 확대 + 굵은 #FF0000 마커, 하단 제목 보호) ---
 CANVAS_SIZE = (1080, 1920)
 JPEG_MAX_BYTES = 1_500_000
-JPEG_QUALITY_STEPS = (94, 90, 86, 82, 76, 72)  # 94 → 90 → 86 → 82 (76/72 는 최후 안전망)
+JPEG_QUALITY_STEPS = (95, 92, 88, 84, 78, 72)  # quality=95 + subsampling=0 (4:4:4 초선명·경량 베이스라인 JPEG)
 
 COLOR_BG = (4, 4, 5)                        # 초고대비 딥 다크 배경 (#040405)
 COLOR_BG_GLOW = (23, 23, 29)                # 중앙 앰비언트 글로우 (#17171D)
@@ -498,8 +501,9 @@ def marker_arrow_path() -> List[StrokePoint]:
   return points
 
 
-def _draw_marker_overlay(canvas: Image.Image) -> None:
-  """2160×3840 RGBA 오버레이에 원형 브러시를 스탬프한 뒤 LANCZOS 로 축소 합성한다."""
+@lru_cache(maxsize=1)
+def _marker_overlay_image() -> Image.Image:
+  """2160×3840 RGBA 오버레이에 원형 브러시를 스탬프한 뒤 LANCZOS 로 축소해 캐시한다."""
   ss = MARKER_SUPERSAMPLE
   overlay = Image.new("RGBA", (CANVAS_SIZE[0] * ss, CANVAS_SIZE[1] * ss), COLOR_MARKER + (0,))
   draw = ImageDraw.Draw(overlay)
@@ -508,8 +512,21 @@ def _draw_marker_overlay(canvas: Image.Image) -> None:
     radius = width / 2 * ss
     sx, sy = x * ss, y * ss
     draw.ellipse((sx - radius, sy - radius, sx + radius, sy + radius), fill=ink)
-  small = overlay.resize(CANVAS_SIZE, _LANCZOS)
+  return overlay.resize(CANVAS_SIZE, _LANCZOS)
+
+
+def _draw_marker_overlay(canvas: Image.Image) -> None:
+  """캐시된 #FF0000 마커 오버레이를 캔버스에 알파 합성한다."""
+  small = _marker_overlay_image()
   canvas.paste(small.convert("RGB"), (0, 0), small)
+
+
+@lru_cache(maxsize=1)
+def _base_canvas_without_count() -> Image.Image:
+  """배경 + 1.35x 좋아요 버튼/하트를 캐시한다 (숫자만 매번 덧그려 고속 렌더링)."""
+  base = _render_background()
+  _draw_like_button(base)
+  return base
 
 
 # ---------------------------------------------------------------------------
@@ -518,10 +535,10 @@ def _draw_marker_overlay(canvas: Image.Image) -> None:
 
 
 def _encode_jpeg(image: Image.Image) -> bytes:
-  """quality 94 부터 단계적으로 낮춰 1.5MB 미만이 되는 첫 결과를 반환한다."""
+  """quality=95, subsampling=0 (4:4:4) 고선명 베이스라인 JPEG 로 인코딩해 1.5MB 미만 첫 결과를 반환한다."""
   for quality in JPEG_QUALITY_STEPS:
     buffer = io.BytesIO()
-    image.save(buffer, format="JPEG", quality=quality, optimize=True, progressive=True)
+    image.save(buffer, format="JPEG", quality=quality, subsampling=0, optimize=True)
     data = buffer.getvalue()
     if len(data) < JPEG_MAX_BYTES:
       return data
@@ -536,13 +553,10 @@ def build_like_thumbnail_image(like_count: int) -> Image.Image:
   if isinstance(like_count, bool) or not isinstance(like_count, int) or like_count < 0:
     raise ValueError("like_count 는 0 이상의 정수여야 합니다.")
 
-  # 1) 배경: 초고대비 다크 #040405 + 중앙 앰비언트 글로우 + ±2 스크린 노이즈
-  canvas = _render_background()
+  # 1) 캐시된 배경 + 좋아요 원형 버튼 + 하트 (1.35x 확대, 4x 슈퍼샘플) 복사
+  canvas = _base_canvas_without_count().copy()
 
-  # 2) 좋아요 원형 버튼 + 하트 (1.35x 확대, 4x 슈퍼샘플)
-  _draw_like_button(canvas)
-
-  # 3) 실시간 좋아요 수 (초대형 숫자 + 쉼표만, 자릿수 티어 + 500px 안전 클램프)
+  # 2) 실시간 좋아요 수 (초대형 숫자 + 쉼표만, 자릿수 티어 + 500px 안전 클램프)
   draw = ImageDraw.Draw(canvas)
   count_text = f"{like_count:,}"
   count_font, _ = fit_count_font(like_count)
@@ -551,7 +565,7 @@ def build_like_thumbnail_image(like_count: int) -> Image.Image:
     draw, COUNT_CENTER[0] - count_w / 2, COUNT_CENTER[1] - count_h / 2, count_text, count_font, COLOR_WHITE
   )
 
-  # 4) 손그림 빨간 마커 원 + 화살표 (2x 슈퍼샘플, 하단 y=1480~1920 비움)
+  # 3) 손그림 빨간 마커 원 + 화살표 (2x 슈퍼샘플 캐시 합성, 하단 y=1480~1920 비움)
   _draw_marker_overlay(canvas)
   return canvas
 
@@ -719,7 +733,7 @@ def should_skip_adaptive_run(state: Dict[str, Any], video_id: str, now_epoch: fl
     return False, "다른 영상의 상태 기록 — 새 영상으로 판단해 점검을 진행합니다."
   scheduled_dt = parse_iso8601_utc(state.get("scheduled_publish_at"))
   if scheduled_dt is not None and float(now_epoch) < scheduled_dt.timestamp() - SCHEDULED_PREWAKE_SEC:
-    if state.get("last_thumb_like_count") is not None:
+    if _get_last_thumb_likes(state) is not None:
       mins_left = max(0.0, (scheduled_dt.timestamp() - float(now_epoch)) / 60.0)
       return True, (f"예약 공개 대기 중 ({state.get('scheduled_publish_at')}, 약 {mins_left:.0f}분 남음) — "
                     "초기 썸네일 동기화 완료 상태이므로 공개 3분 전까지 API 0 units 로 대기합니다.")
@@ -787,17 +801,17 @@ def compute_viral_write_pacing(
   like_delta: int = 0,
   adaptive_cooldown: bool = False,
 ) -> Dict[str, Any]:
-  """최후 쿼터 안전망 (당일 누적 사용량 >= viral_threshold, 기본 8,200 units 이상일 때만 작동).
+  """최후 쿼터 안전망 (당일 누적 사용량 >= viral_threshold, 기본 9,000 units 이상일 때만 작동).
 
-  0 ~ 8,200 units 구간에서는 누적 좋아요 개수나 상승 속도와 무관하게 쓰기 지연을 걸지 않아
-  Velocity-Boost(35s / 60s) 가 100% 자유롭게 즉시 반영된다.
-  8,200 units 이상 도달 시에만 PT 자정 초기화까지 남은 쿼터로 쓰기 간격을 보호한다(최대 600초).
+  0 ~ 9,000 units 구간에서는 누적 좋아요 개수나 상승 속도와 무관하게 쓰기 지연을 걸지 않아
+  Velocity-Boost(20s / 30s) 가 100% 자유롭게 즉시 반영된다.
+  9,000 units 이상 도달 시에만 PT 자정 초기화까지 남은 쿼터로 1:1 원자적 쓰기 간격을 보호한다(최대 600초).
   """
   del display_count, like_delta, adaptive_cooldown  # 개수 비례 감속 폐지 (속도 기반 풀가동)
   limit = min(int(quota_limit), HARD_MAX_DAILY_QUOTA)
   used = int(units_used)
   seconds_left = seconds_until_pt_midnight(now_epoch)
-  reserved_reads = max(0, int(math.ceil(seconds_left / 60.0)))
+  reserved_reads = max(0, int(math.ceil(seconds_left / float(MAX_IDLE_POLL_SEC))))
   headroom = limit - used - reserved_reads
   quota_tier_active = used >= int(viral_threshold)
   result: Dict[str, Any] = {
@@ -815,7 +829,8 @@ def compute_viral_write_pacing(
   if not quota_tier_active:
     return result
 
-  remaining_writes = max(1, headroom // COST_VIDEOS_UPDATE)
+  atomic_write_cost = COST_THUMBNAILS_SET + COST_VIDEOS_UPDATE
+  remaining_writes = max(1, headroom // atomic_write_cost)
   raw_interval = seconds_left / remaining_writes
   min_interval = 0 if raw_interval <= 20.0 else min(MAX_PACE_COOLDOWN_SEC, int(math.ceil(raw_interval)))
   result["remaining_writes"] = remaining_writes
@@ -829,6 +844,29 @@ def compute_viral_write_pacing(
       result["should_wait"] = True
       result["wait_sec"] = min_interval - elapsed
   return result
+
+
+def _kst_ts(now_epoch: Optional[float] = None) -> str:
+  ts = time.time() if now_epoch is None else float(now_epoch)
+  return datetime.fromtimestamp(ts, KST_TIMEZONE).strftime("%H:%M:%S KST")
+
+
+def _get_last_thumb_likes(state: Dict[str, Any]) -> Optional[int]:
+  """last_thumb_likes(우선) 또는 레거시 last_thumb_like_count 에서 마지막 성공 썸네일 좋아요 수를 읽는다."""
+  for key in ("last_thumb_likes", "last_thumb_like_count"):
+    raw = state.get(key)
+    if raw is not None and not isinstance(raw, bool):
+      try:
+        return int(raw)
+      except (TypeError, ValueError):
+        continue
+  return None
+
+
+def _set_last_thumb_likes(state: Dict[str, Any], value: Optional[int]) -> None:
+  """last_thumb_likes 와 하위 호환 키 last_thumb_like_count 를 함께 갱신한다."""
+  state["last_thumb_likes"] = value
+  state["last_thumb_like_count"] = value
 
 
 def resolve_quota_state_path() -> Path:
@@ -877,9 +915,9 @@ def _sanitize_tracking_fields(state: Dict[str, Any]) -> None:
 
 
 def load_quota_state(path: Path, now_epoch: Optional[float] = None) -> Dict[str, Any]:
-  """상태를 읽는다. PT 날짜가 바뀌었으면 units_used 만 0 으로 초기화하고 추적 필드는 유지한다."""
+  """상태를 읽는다. PT 날짜(America/Los_Angeles, 17:00 KST 초기화)가 바뀌었으면 units_used 만 0 으로 초기화한다."""
   today = quota_today(now_epoch)
-  state: Dict[str, Any] = {"date": today, "units_used": 0}
+  state: Dict[str, Any] = {"date": today, "quota_timezone": QUOTA_TIMEZONE, "units_used": 0}
   state.update(dict(VIDEO_TRACKING_DEFAULTS))
   try:
     with Path(path).open("r", encoding="utf-8") as handle:
@@ -891,6 +929,7 @@ def load_quota_state(path: Path, now_epoch: Optional[float] = None) -> Dict[str,
   for key in VIDEO_TRACKING_DEFAULTS:
     if key in saved:
       state[key] = saved[key]
+  _set_last_thumb_likes(state, _get_last_thumb_likes(saved))
   _sanitize_tracking_fields(state)
   if saved.get("date") == today:
     try:
@@ -929,48 +968,32 @@ def charge_quota(path: Path, state: Dict[str, Any], units: int) -> None:
 
 
 def resolve_quota_limit() -> int:
-  """yt_auth.get_quota_limit() 를 사용하되 하드 상한 10,000 을 한 번 더 강제한다."""
-  yt_auth = _import_yt_auth()
-  return min(int(yt_auth.get_quota_limit()), HARD_MAX_DAILY_QUOTA)
+  """YT_DAILY_QUOTA_LIMIT 이 명시되면 그 값을(상한 10,000), 미설정이면 DEFAULT_DAILY_QUOTA_LIMIT(9,600) 을 반환한다."""
+  raw = os.environ.get("YT_DAILY_QUOTA_LIMIT")
+  if raw is not None and raw.strip():
+    yt_auth = _import_yt_auth()
+    return min(int(yt_auth.get_quota_limit()), HARD_MAX_DAILY_QUOTA)
+  return DEFAULT_DAILY_QUOTA_LIMIT
 
 
 def resolve_thumb_conserve_threshold() -> int:
-  """EP03_THUMB_CONSERVE_THRESHOLD (기본 3,000) 를 읽는다. 0 이상 정수만 허용하고 10,000 으로 상한을 둔다."""
-  raw = os.environ.get("EP03_THUMB_CONSERVE_THRESHOLD", "").strip()
-  if not raw:
-    return DEFAULT_THUMB_CONSERVE_THRESHOLD
-  try:
-    value = int(raw)
-  except ValueError:
-    value = -1
-  if value < 0:
-    print(f"[경고] EP03_THUMB_CONSERVE_THRESHOLD 가 0 이상의 정수가 아니어서 기본값 "
-          f"{DEFAULT_THUMB_CONSERVE_THRESHOLD:,} 을 사용합니다.")
-    return DEFAULT_THUMB_CONSERVE_THRESHOLD
-  return min(value, HARD_MAX_DAILY_QUOTA)
+  """레거시 호환용 (1:1 동기화 원칙에 따라 썸네일 단독 스킵은 사용하지 않는다)."""
+  return HARD_MAX_DAILY_QUOTA
 
 
 def thumb_conserve_min_delta(like_count: int) -> int:
-  """Tier 2 썸네일 갱신에 필요한 최소 변화폭: max(5, 좋아요 // 25)."""
+  """레거시 호환용 최소 변화폭 계산."""
   return max(THUMB_CONSERVE_MIN_DELTA, int(like_count) // THUMB_CONSERVE_RATIO_DIVISOR)
 
 
 def should_conserve_thumbnail(state: Dict[str, Any], like_count: int, threshold: int) -> bool:
-  """오늘 사용량 > 임계값 이고 직전 썸네일 대비 변화폭 < max(5, 좋아요 // 25) 이면 True (썸네일 생략)."""
-  if int(state["units_used"]) <= threshold:
-    return False
-  last_thumb = state.get("last_thumb_like_count")
-  if last_thumb is None:
-    return False
-  try:
-    last_thumb_value = int(last_thumb)
-  except (TypeError, ValueError):
-    return False  # 손상된 값이면 절약하지 않고 정상 갱신
-  return abs(like_count - last_thumb_value) < thumb_conserve_min_delta(like_count)
+  """제목·썸네일 1:1 완전 동기화(0초 지연) 정책에 따라 썸네일 단독 절약 스킵을 영구 비활성화한다."""
+  del state, like_count, threshold
+  return False
 
 
 def resolve_viral_pace_threshold() -> int:
-  """EP03_VIRAL_PACE_THRESHOLD (기본 5,500) 를 읽는다. 0 이상 정수만 허용하고 10,000 으로 상한을 둔다."""
+  """EP03_VIRAL_PACE_THRESHOLD (기본 9,000) 를 읽는다. 0 이상 정수만 허용하고 10,000 으로 상한을 둔다."""
   raw = os.environ.get("EP03_VIRAL_PACE_THRESHOLD", "").strip()
   if not raw:
     return DEFAULT_VIRAL_PACE_THRESHOLD
@@ -1017,14 +1040,30 @@ def _ensure_json(raw: str, label: str) -> None:
     raise RuntimeError(f"{label} 환경변수가 올바른 JSON 이 아닙니다 (값은 출력하지 않습니다).") from None
 
 
+_VERIFIED_SESSION_KEYS: set = set()
+
+
+def _verify_channel_once(yt_auth: Any, service: Any, session_key: str) -> None:
+  """프로세스/토큰당 1회 channels.list(mine=True) 로 더라이어(UCqcM9K8tC2dUofyH7tdXUtA)를 하드 검증한다."""
+  if session_key in _VERIFIED_SESSION_KEYS:
+    return
+  yt_auth.assert_theliar_channel(service, expected_channel_id=EXPECTED_CHANNEL_ID, part="snippet")
+  _VERIFIED_SESSION_KEYS.add(session_key)
+
+
 @contextmanager
 def youtube_service_context() -> Iterator[Any]:
   """인증된 YouTube 서비스를 제공한다. 클라우드 모드의 임시 시크릿 파일은 finally 에서 반드시 삭제한다."""
+  import hashlib
+
   yt_auth = _import_yt_auth()
   token_json = os.environ.get("YT_TOKEN_JSON", "")
   if not token_json.strip():
     print("[auth] 로컬 모드 (.secrets 토큰, 비대화형)")
-    yield yt_auth.get_youtube_service(interactive=False)
+    service = yt_auth.get_youtube_service(interactive=False)
+    session_key = "local:" + str(yt_auth.get_token_path())
+    _verify_channel_once(yt_auth, service, session_key)
+    yield service
     return
 
   print("[auth] 클라우드 모드 (YT_TOKEN_JSON, 비대화형)")
@@ -1042,11 +1081,14 @@ def youtube_service_context() -> Iterator[Any]:
       _ensure_json(secret_json, "YT_CLIENT_SECRET_JSON")
       _write_private_file(secret_path, secret_json)
 
-    yield yt_auth.get_youtube_service(
+    service = yt_auth.get_youtube_service(
       interactive=False,
       client_secret_path=secret_path,
       token_path=token_path,
     )
+    session_key = "cloud:" + hashlib.sha256(token_json.encode("utf-8")).hexdigest()[:16]
+    _verify_channel_once(yt_auth, service, session_key)
+    yield service
   finally:
     # 갱신된 토큰(save_token_atomic)까지 포함해 디렉터리째 삭제
     shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -1171,11 +1213,8 @@ def sync_video_like_state(
   state_file = Path(state_path) if state_path is not None else resolve_quota_state_path()
   state = load_quota_state(state_file, now)
   limit = min(int(quota_limit), HARD_MAX_DAILY_QUOTA)
-  conserve_threshold = (
-    resolve_thumb_conserve_threshold()
-    if thumb_conserve_threshold is None
-    else max(0, min(int(thumb_conserve_threshold), HARD_MAX_DAILY_QUOTA))
-  )
+  ts = _kst_ts(now)
+  del thumb_conserve_threshold  # 1:1 동기화 정책으로 썸네일 단독 절약 임계값은 미사용
   pace_threshold = (
     resolve_viral_pace_threshold()
     if viral_pace_threshold is None
@@ -1227,6 +1266,11 @@ def sync_video_like_state(
     raise RuntimeError("영상을 찾지 못했습니다. video ID 와 인증 계정(채널 전용 비공개 OAuth 계정) 소유 여부를 확인하세요.")
   item = items[0]
   snippet = item.get("snippet") or {}
+  snippet_channel_id = snippet.get("channelId")
+  if snippet_channel_id and snippet_channel_id != EXPECTED_CHANNEL_ID:
+    raise RuntimeError(
+      f"채널 불일치로 즉시 중단합니다: video={video_id} channelId={snippet_channel_id} != {EXPECTED_CHANNEL_ID}"
+    )
   status_obj = item.get("status") or {}
   statistics = item.get("statistics") or {}
   if "likeCount" not in statistics:
@@ -1241,7 +1285,7 @@ def sync_video_like_state(
   result["like_count"] = like_count
   result["display_like_count"] = display_count
   if like_count == 0:
-    print(f"[안내] likeCount=0 → 콜드스타트 하한선 적용: 최소 '{display_count}개 / ♥ {display_count}' 유지")
+    print(f"[{ts}] [안내] likeCount=0 → 콜드스타트 하한선 적용: 최소 '{display_count}개 / ♥ {display_count}' 유지")
 
   # 2-1) 점검 텔레메트리 + 예약 시각(publishAt) 감지 + Auto-Surge
   prev_like_count = state.get("last_like_count")
@@ -1264,7 +1308,7 @@ def sync_video_like_state(
     existing_surge = _optional_float(state.get("surge_until_epoch")) or 0.0
     state["surge_until_epoch"] = max(existing_surge, now + SURGE_DURATION_SEC)
     result["surge_triggered"] = True
-    print(f"[Velocity-Boost] 좋아요 급변 {like_delta:+d} (|Δ| >= {SURGE_MIN_DELTA}) — "
+    print(f"[{ts}] [Velocity-Boost] 좋아요 급변 {like_delta:+d} (|Δ| >= {SURGE_MIN_DELTA}) — "
           f"다음 주기 {TURBO_POLL_SEC}초 초고속 터보 가동!")
   new_idle_streak, next_poll_sec = compute_velocity_poll_sec(
     like_delta,
@@ -1283,7 +1327,7 @@ def sync_video_like_state(
   )
   save_quota_state(state_file, state)
 
-  # 3) 목표 제목 및 제목/썸네일 갱신 필요 여부 분리 판별 (상승·하락 양방향 + 전체 숫자 토큰 일치 멱등성 가드)
+  # 3) 목표 제목 및 제목/썸네일 갱신 필요 여부 분리 판별 (상승·하락 양방향 + last_thumb_likes Self-Healing)
   target_title = format_target_title(display_count, template)
   current_title = snippet.get("title", "")
   title_match = TITLE_COUNT_PATTERN.search(current_title)
@@ -1295,26 +1339,16 @@ def sync_video_like_state(
       current_title_count = None
   title_has_target_token = (current_title == target_title) or (current_title_count == display_count)
   title_needs_update = not title_has_target_token
-  last_thumb_raw = state.get("last_thumb_like_count")
-  thumb_already_initialized = prev_video_id == video_id and last_thumb_raw is not None and not isinstance(last_thumb_raw, bool)
-  thumb_synced_for_like = (
-    prev_video_id == video_id
-    and not isinstance(last_thumb_raw, bool)
-    and last_thumb_raw == display_count
-  )
-  # 다른 러너(로컬 데몬 ↔ GitHub Actions)가 이미 라이브 제목에 {display_count}개입니다 를 반영했다면
-  # 썸네일도 동시 반영된 것으로 간주해 중복 thumbnails.set (50 units) 를 건너뛴다.
-  external_runner_synced = title_has_target_token and thumb_already_initialized
-  if external_runner_synced and not thumb_synced_for_like:
-    state["last_thumb_like_count"] = display_count
-    save_quota_state(state_file, state)
-    thumb_synced_for_like = True
+  last_thumb_val = _get_last_thumb_likes(state)
+  thumb_synced_for_like = (prev_video_id == video_id) and (last_thumb_val == display_count)
+  # Self-Healing: 라이브 제목이 이미 '{N}개입니다' 와 일치하더라도 last_thumb_likes != N 이면
+  # 별도 생략/위조 없이 즉시 thumbnails.set 을 강제 보정 실행한다.
   thumb_needs_update = (not title_only) and (not thumb_synced_for_like)
 
   # 4) 제목·썸네일 모두 이미 동기화됨 → 즉시 종료
   if not title_needs_update and not thumb_needs_update:
-    print(f"[No change] likeCount={like_count:,} (표시={display_count:,}) | 제목·썸네일 동일 | 1 unit 사용, 쓰기 0회 "
-          f"(오늘 {state['units_used']}/{limit})")
+    print(f"[{ts}] [No change] likeCount={like_count:,} (표시={display_count:,}) | 제목·썸네일 동일(last_thumb_likes={last_thumb_val}) | "
+          f"1 unit 사용, 쓰기 0회 (오늘 {state['units_used']}/{limit})")
     state["last_title"] = current_title
     save_quota_state(state_file, state)
     result["status"] = "no_change"
@@ -1324,18 +1358,9 @@ def sync_video_like_state(
   processing_status = (item.get("processingDetails") or {}).get("processingStatus")
   thumb_eligible = thumb_needs_update and processing_status == "succeeded"
   if thumb_needs_update and processing_status != "succeeded":
-    print(f"[안전 경고] processingStatus={processing_status!r} — 처리 완료 전에는 thumbnails.set 을 건너뜁니다.")
+    print(f"[{ts}] [안전 경고] processingStatus={processing_status!r} — 처리 완료 전에는 thumbnails.set 을 건너뜁니다.")
 
-  # 5-1) Tier 2 바이럴 쿼터 절약 가드 (dry-run / apply 공통 적용)
-  if thumb_eligible and should_conserve_thumbnail(state, display_count, conserve_threshold):
-    last_thumb = int(state["last_thumb_like_count"])
-    print(f"[쿼터 절약] 오늘 사용량 {int(state['units_used']):,} > {conserve_threshold:,} units — "
-          f"직전 썸네일 대비 변화폭 {abs(display_count - last_thumb)} < {thumb_conserve_min_delta(display_count)} "
-          f"이므로 thumbnails.set 을 건너뜁니다.")
-    thumb_eligible = False
-    result["thumb_conserved"] = True
-
-  # 5-2) Tier 3 바이럴 페이서 + 구간별 적응형 쓰기 쿨다운
+  # 5-1) Tier 3 최후 쿼터 페이서 (9,000+ units 이상에서만 작동, 썸네일 단독 생략 없음)
   pacing = compute_viral_write_pacing(
     int(state["units_used"]),
     limit,
@@ -1349,16 +1374,12 @@ def sync_video_like_state(
   result["pacing"] = pacing
   if pacing["active"] and (title_needs_update or thumb_eligible):
     if pacing.get("quota_tier_active"):
-      print(f"[바이럴 페이서] 오늘 사용량 {int(state['units_used']):,} > {pace_threshold:,} units — "
+      print(f"[{ts}] [바이럴 페이서] 오늘 사용량 {int(state['units_used']):,} >= {pace_threshold:,} units — "
             f"PT 자정까지 {pacing['seconds_until_reset']:.0f}초, 읽기 예약 {pacing['reserved_reads']} units, "
-            f"남은 쓰기 {pacing['remaining_writes']}회 → 최소 쓰기 간격 {pacing['min_write_interval_sec']}초")
+            f"남은 1:1 쓰기 {pacing['remaining_writes']}회 → 최소 쓰기 간격 {pacing['min_write_interval_sec']}초")
     elif adaptive_cooldown:
-      print(f"[적응형 쿨다운] 좋아요={display_count:,} · 오늘={int(state['units_used']):,}/{limit:,} → "
+      print(f"[{ts}] [적응형 쿨다운] 좋아요={display_count:,} · 오늘={int(state['units_used']):,}/{limit:,} → "
             f"쓰기 최소 간격 {pacing['min_write_interval_sec']}초")
-    if thumb_eligible and title_needs_update and pacing["headroom_units"] < COST_VIDEOS_UPDATE + COST_THUMBNAILS_SET:
-      print("[바이럴 페이서] 남은 쿼터가 빠듯해 썸네일을 생략하고 제목 갱신을 우선합니다.")
-      thumb_eligible = False
-      result["thumb_conserved"] = True
 
   # 6) dry-run: 쓰기 0회
   if dry_run:
@@ -1366,12 +1387,11 @@ def sync_video_like_state(
     print(f"  현재 제목     : {current_title}")
     print(f"  목표 제목     : {target_title}")
     print(f"  제목 갱신     : {'예정' if title_needs_update else '생략 (이미 동일)'}")
-    print(f"  likeCount     : {like_count:,} (표시={display_count:,})")
+    print(f"  likeCount     : {like_count:,} (표시={display_count:,}, last_thumb_likes={last_thumb_val})")
     print(f"  processing    : {processing_status}")
-    print(f"  썸네일 갱신   : {'예정' if thumb_eligible else '건너뜀'}"
-          f"{' (--title-only)' if title_only else ''}"
-          f"{' (쿼터 절약)' if result['thumb_conserved'] else ''}")
-    planned = (COST_VIDEOS_UPDATE if title_needs_update else 0) + (COST_THUMBNAILS_SET if thumb_eligible else 0)
+    print(f"  썸네일 갱신   : {'예정 (선행 업로드)' if thumb_eligible else '건너뜀'}"
+          f"{' (--title-only)' if title_only else ''}")
+    planned = (COST_THUMBNAILS_SET if thumb_eligible else 0) + (COST_VIDEOS_UPDATE if title_needs_update else 0)
     print(f"  --apply 예상  : {planned} units (오늘 {state['units_used']}/{limit})")
     if pacing["should_wait"] and (title_needs_update or thumb_eligible):
       print(f"  쓰기 대기     : --apply 였다면 write_cooldown ({pacing['wait_sec']:.0f}초 남음)")
@@ -1381,9 +1401,9 @@ def sync_video_like_state(
     result["status"] = "dry_run"
     return result
 
-  # 6-0) 가드(processing/절약) 적용 후 실제로 쓸 항목이 없으면 쓰기 없이 종료
+  # 6-0) 가드(processing) 적용 후 실제로 쓸 항목이 없으면 쓰기 없이 종료
   if not title_needs_update and not thumb_eligible:
-    print(f"[No change] likeCount={like_count:,} (표시={display_count:,}) | 제목 동일 · 썸네일 보류 — 쓰기 0회 "
+    print(f"[{ts}] [No change] likeCount={like_count:,} (표시={display_count:,}) | 제목 동일 · 썸네일 보류 — 쓰기 0회 "
           f"(오늘 {state['units_used']}/{limit})")
     state["last_title"] = current_title
     save_quota_state(state_file, state)
@@ -1392,46 +1412,58 @@ def sync_video_like_state(
 
   # 6-1) Tier 3 쓰기 쿨다운: 읽기(텔레메트리)는 이미 저장됨, 쓰기만 다음 점검으로 미룬다
   if pacing["should_wait"]:
-    print(f"[write_cooldown] 직전 쓰기 후 {pacing['elapsed_since_write']:.0f}초 < "
-          f"{pacing['min_write_interval_sec']}초 — 쓰기를 건너뜁니다 ({pacing['wait_sec']:.0f}초 후 최신 숫자로 반영). "
+    print(f"[{ts}] [write_cooldown] 직전 쓰기 후 {pacing['elapsed_since_write']:.0f}초 < "
+          f"{pacing['min_write_interval_sec']}초 — 1:1 쓰기를 건너뜁니다 ({pacing['wait_sec']:.0f}초 후 최신 숫자로 반영). "
           f"likeCount={like_count:,} (표시={display_count:,}, 오늘 {state['units_used']}/{limit})")
     result["status"] = "write_cooldown"
     return result
 
-  # 7) apply: 쓰기 쿼터 재확인 (제목+썸네일 동시 필요 시 썸네일 불가면 제목만으로 강등)
-  if title_needs_update and thumb_eligible and not quota_allows(state, COST_VIDEOS_UPDATE + COST_THUMBNAILS_SET, limit):
-    print("[쿼터 가드] 썸네일까지 반영할 쿼터가 부족해 제목만 업데이트합니다.")
-    thumb_eligible = False
-  if title_needs_update and not quota_allows(state, COST_VIDEOS_UPDATE, limit):
-    print(f"[쿼터 가드] 오늘 사용량 {state['units_used']}/{limit} units — 제목 쓰기 호출을 건너뜁니다.")
-    result["status"] = "quota_blocked"
-    return result
-  if not title_needs_update and thumb_eligible and not quota_allows(state, COST_THUMBNAILS_SET, limit):
-    print(f"[쿼터 가드] 오늘 사용량 {state['units_used']}/{limit} units — 썸네일 쓰기 호출을 건너뜁니다.")
+  # 7) apply: 1:1 원자적 쿼터 확인 (제목+썸네일 동시 필요 시 100 units 모두 가능해야 실행 — 제목만 단독 강등 금지)
+  required_write_units = (
+    (COST_THUMBNAILS_SET if thumb_eligible else 0) + (COST_VIDEOS_UPDATE if title_needs_update else 0)
+  )
+  if required_write_units > 0 and not quota_allows(state, required_write_units, limit):
+    print(f"[{ts}] [쿼터 가드] 오늘 사용량 {state['units_used']}/{limit} units (필요 {required_write_units}) — "
+          f"1:1 동기화 쓰기를 건너뜁니다.")
     result["status"] = "quota_blocked"
     return result
 
   updated_snippet = _build_updated_snippet(snippet, target_title) if title_needs_update else None
 
-  # 썸네일은 쓰기 전에 미리 렌더링 (폰트 누락 등 실패 시 제목만 반영)
+  # 썸네일은 쓰기 전에 미리 렌더링 (실패 시 예외를 전파해 제목만 단독 변경되는 불일치 방지)
   tmp_jpg: Optional[Path] = None
   try:
     if thumb_eligible:
       fd, tmp_name = tempfile.mkstemp(prefix="theliar_ep03_thumb_", suffix=".jpg")
       os.close(fd)
       tmp_jpg = Path(tmp_name)
-      try:
-        render_like_thumbnail(display_count, tmp_jpg)
-      except (OSError, ValueError, RuntimeError) as exc:
-        print(f"[경고] 썸네일 렌더링 실패로 썸네일 업로드를 건너뜁니다: {type(exc).__name__}")
-        thumb_eligible = False
-        if not title_needs_update:
-          state["last_title"] = current_title
-          save_quota_state(state_file, state)
-          result["status"] = "no_change"
-          return result
+      render_like_thumbnail(display_count, tmp_jpg)
 
-    # videos.update (50 units) — 제목이 실제로 달라질 때만 호출
+    # 7-1) thumbnails.set (50 units) 선행 호출 — 이미지 CDN/트랜스코딩을 먼저 시작시킨 직후 videos.update 실행
+    if thumb_eligible and tmp_jpg is not None:
+      from googleapiclient.http import MediaFileUpload
+
+      try:
+        try:
+          youtube.thumbnails().set(
+            videoId=video_id,
+            media_body=MediaFileUpload(str(tmp_jpg), mimetype="image/jpeg", resumable=False),
+          ).execute()
+        finally:
+          charge_quota(state_file, state, COST_THUMBNAILS_SET)
+          result["units_used_this_run"] += COST_THUMBNAILS_SET
+      except Exception as exc:
+        if is_quota_exceeded_http_error(exc):
+          return _mark_quota_exhausted(state_file, state, result)
+        raise
+      result["writes"] += 1
+      result["thumbnail_updated"] = True
+      _set_last_thumb_likes(state, display_count)
+      state["last_write_epoch"] = now
+      save_quota_state(state_file, state)
+      print(f"[{ts}] [apply] 썸네일 선행 업로드 완료 (likeCount={like_count:,}, 표시={display_count:,})")
+
+    # 7-2) videos.update (50 units) — thumbnails.set 직후 0초 지연으로 즉시 호출
     if title_needs_update and updated_snippet is not None:
       try:
         try:
@@ -1447,36 +1479,11 @@ def sync_video_like_state(
       result["title_updated"] = True
       state.update(last_title=target_title, last_write_epoch=now)
       save_quota_state(state_file, state)
-      print(f"[apply] 제목 업데이트 완료: {current_title!r} → {target_title!r}")
+      print(f"[{ts}] [apply] 제목 즉시 동기화 완료: {current_title!r} → {target_title!r}")
     else:
       state["last_title"] = current_title
       save_quota_state(state_file, state)
-      print("[apply] 제목이 이미 동일해 videos.update (50 units) 를 생략하고 썸네일만 단독 갱신합니다.")
-
-    # thumbnails.set (50 units)
-    if thumb_eligible and tmp_jpg is not None:
-      from googleapiclient.http import MediaFileUpload
-
-      try:
-        try:
-          youtube.thumbnails().set(
-            videoId=video_id,
-            media_body=MediaFileUpload(str(tmp_jpg), mimetype="image/jpeg"),
-          ).execute()
-        finally:
-          charge_quota(state_file, state, COST_THUMBNAILS_SET)
-          result["units_used_this_run"] += COST_THUMBNAILS_SET
-      except Exception as exc:
-        if is_quota_exceeded_http_error(exc):
-          return _mark_quota_exhausted(state_file, state, result)
-        raise
-      result["writes"] += 1
-      result["thumbnail_updated"] = True
-      # 썸네일 반영 성공 시에만 절약 가드 기준값 및 쓰기 시각 갱신
-      state["last_thumb_like_count"] = display_count
-      state["last_write_epoch"] = now
-      save_quota_state(state_file, state)
-      print(f"[apply] 썸네일 업데이트 완료 (likeCount={like_count:,}, 표시={display_count:,})")
+      print(f"[{ts}] [apply] 제목이 이미 동일해 videos.update (50 units) 를 생략하고 썸네일만 단독 보정했습니다.")
   finally:
     if tmp_jpg is not None:
       try:
@@ -1484,7 +1491,7 @@ def sync_video_like_state(
       except OSError:
         pass
 
-  print(f"[apply] 이번 실행 {result['units_used_this_run']} units, 쓰기 {result['writes']}회 "
+  print(f"[{ts}] [apply] 이번 실행 {result['units_used_this_run']} units, 쓰기 {result['writes']}회 "
         f"(오늘 {state['units_used']}/{limit})")
   result["status"] = "applied"
   return result
@@ -1616,9 +1623,9 @@ def _sleep_interruptible(seconds: float, stop_flag: List[bool], sleep_fn: Callab
 
 
 def _daemon_poll_interval(state: Dict[str, Any], now_epoch: float, base_poll_sec: int) -> int:
-  """Velocity-Boost(35s/60s) + Idle Micro-Backoff(+15s, 상한 300s) 주기를 반환한다.
+  """Velocity-Boost(20s/30s) + Idle Micro-Backoff(+10s, 상한 240s) 주기를 반환한다.
 
-  오직 당일 누적 사용량이 DEFAULT_VIRAL_PACE_THRESHOLD(8,200 units) 이상일 때만 최후 쿼터 안전망으로 완충한다.
+  오직 당일 누적 사용량이 DEFAULT_VIRAL_PACE_THRESHOLD(9,000 units) 이상일 때만 최후 쿼터 안전망으로 완충한다.
   """
   del base_poll_sec
   next_sec = int(state.get("next_poll_sec") or BASE_POLL_SEC)
@@ -1662,7 +1669,7 @@ def run_local_daemon(
     pass  # 비메인 스레드 호출(테스트 등) 허용
 
   ticks = 0
-  print(f"[daemon] 로컬 상주 감시 시작 (video={video_id}, 기본 읽기 주기={poll_sec}초, apply={apply})", flush=True)
+  print(f"[{_kst_ts(now_fn())}] [daemon] 로컬 상주 감시 시작 (video={video_id}, 기본 읽기 주기={poll_sec}초, apply={apply})", flush=True)
   try:
     while not stop_flag[0]:
       if max_ticks is not None and ticks >= max_ticks:
@@ -1675,11 +1682,11 @@ def run_local_daemon(
       if (
         sched_dt is not None
         and state.get("last_video_id") == video_id
-        and state.get("last_thumb_like_count") is not None
+        and _get_last_thumb_likes(state) is not None
         and now < sched_dt.timestamp() - SCHEDULED_PREWAKE_SEC
       ):
         wake_in = (sched_dt.timestamp() - SCHEDULED_PREWAKE_SEC) - now
-        print(f"[daemon] 예약 공개({state.get('scheduled_publish_at')}) 3분 전까지 API 0 units 대기 ({wake_in:.0f}초)", flush=True)
+        print(f"[{_kst_ts(now)}] [daemon] 예약 공개({state.get('scheduled_publish_at')}) 3분 전까지 API 0 units 대기 ({wake_in:.0f}초)", flush=True)
         _sleep_interruptible(min(wake_in, 60.0), stop_flag, sleep_fn)
         continue
 

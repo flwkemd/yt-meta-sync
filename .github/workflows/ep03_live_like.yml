@@ -1,10 +1,10 @@
-# 더라이어(@theliarkr) Ep 3 — 실시간 좋아요 수 제목 + v3-B 쇼츠 하트 UI 썸네일 동기화
+# 더라이어(@theliarkr) Ep 3 — 실시간 좋아요 수 제목 + C안 쇼츠 하트 UI 썸네일 1:1 동기화
 # - 저장소 Variables: EP03_VIDEO_ID (필수, 비어 있으면 러너 없이 건너뜀), YT_DAILY_QUOTA_LIMIT, EP03_TITLE_TEMPLATE,
-#                     EP03_THUMB_CONSERVE_THRESHOLD (기본 3000), EP03_VIRAL_PACE_THRESHOLD (기본 5500)
+#                     EP03_VIRAL_PACE_THRESHOLD (기본 9000)
 # - 저장소 Secrets  : YT_TOKEN_JSON (필수, 채널 전용 비공개 OAuth 계정 토큰), YT_CLIENT_SECRET_JSON (선택)
-# - 쿼터 상태 파일은 actions/cache 로 실행 간에 이어 붙여 일일 누적 쿼터 가드를 유지한다.
-# - GitHub Actions cron 최소 주기(5분)를 넘기 위해 예약 실행은 --adaptive 로 1회 실행 안에서
-#   게시 후 경과 시간에 맞춰 최대 240초 동안 1분/3분/5분/10분 주기로 점검한다.
+# - 쿼터 상태 파일은 actions/cache 로 실행 간에 이어 붙여 일일 누적 쿼터 가드 및 last_thumb_likes Self-Healing 을 유지한다.
+# - 예약 cron(*/5 * * * *)은 로컬 20s/30s 데몬과 충돌하지 않도록 1회 원자적 백업 점검(--apply)으로 동작하며,
+#   로컬 PC 미가동 시 수동 workflow_dispatch 에서 adaptive=true 로 4분 루프를 선택할 수 있다.
 name: Ep 03 Live Like Title & Thumbnail Sync
 
 on:
@@ -96,10 +96,9 @@ jobs:
           YT_CLIENT_SECRET_JSON: ${{ secrets.YT_CLIENT_SECRET_JSON }}
           YT_TOKEN_JSON: ${{ secrets.YT_TOKEN_JSON }}
           EP03_VIDEO_ID: ${{ vars.EP03_VIDEO_ID }}
-          YT_DAILY_QUOTA_LIMIT: ${{ vars.YT_DAILY_QUOTA_LIMIT || '9000' }}
+          YT_DAILY_QUOTA_LIMIT: ${{ vars.YT_DAILY_QUOTA_LIMIT || '9600' }}
           EP03_TITLE_TEMPLATE: ${{ vars.EP03_TITLE_TEMPLATE }}
-          EP03_THUMB_CONSERVE_THRESHOLD: ${{ vars.EP03_THUMB_CONSERVE_THRESHOLD || '3000' }}
-          EP03_VIRAL_PACE_THRESHOLD: ${{ vars.EP03_VIRAL_PACE_THRESHOLD || '5500' }}
+          EP03_VIRAL_PACE_THRESHOLD: ${{ vars.EP03_VIRAL_PACE_THRESHOLD || '9000' }}
           EP03_QUOTA_STATE_PATH: ${{ github.workspace }}/.ep03-state/quota_state.json
           EVENT_NAME: ${{ github.event_name }}
           INPUT_MODE: ${{ inputs.mode }}
@@ -116,8 +115,8 @@ jobs:
 
           FLAGS=()
           if [ "${EVENT_NAME}" = "schedule" ]; then
-            # 예약 실행: 항상 실제 반영 + 적응형 다단계 루프
-            FLAGS+=(--apply --adaptive)
+            # 예약 백업 실행: 로컬 데몬 간섭 방지를 위해 단일 원자적 점검(--apply)
+            FLAGS+=(--apply)
           else
             if [ "${INPUT_MODE:-}" = "apply" ]; then
               FLAGS+=(--apply)
