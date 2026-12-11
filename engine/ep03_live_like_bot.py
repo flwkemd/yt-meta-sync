@@ -69,7 +69,13 @@ try:
 except ImportError:  # pragma: no cover - Windows 는 지원 대상 아님
   fcntl = None  # type: ignore[assignment]
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont
+try:
+  from PIL import Image, ImageChops, ImageDraw, ImageFont
+except ImportError:  # --precheck-only 는 Pillow 설치 전 stdlib 만으로 실행 가능해야 한다
+  Image = None  # type: ignore[assignment]
+  ImageChops = None  # type: ignore[assignment]
+  ImageDraw = None  # type: ignore[assignment]
+  ImageFont = None  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
 # 경로 및 상수
@@ -235,12 +241,21 @@ HEART_PATH_SEGMENTS: Tuple[Tuple[Point, ...], ...] = (
 )
 HEART_VIEWBOX_BOUNDS = (2.0, 3.0, 22.0, 21.35)  # (x0, y0, x1, y1)
 
-try:
-  _BICUBIC = Image.Resampling.BICUBIC  # Pillow >= 9.1
-  _LANCZOS = Image.Resampling.LANCZOS
-except AttributeError:  # pragma: no cover
-  _BICUBIC = Image.BICUBIC  # type: ignore[attr-defined]
-  _LANCZOS = Image.LANCZOS  # type: ignore[attr-defined]
+if Image is not None:
+  try:
+    _BICUBIC = Image.Resampling.BICUBIC  # Pillow >= 9.1
+    _LANCZOS = Image.Resampling.LANCZOS
+  except AttributeError:  # pragma: no cover
+    _BICUBIC = Image.BICUBIC  # type: ignore[attr-defined]
+    _LANCZOS = Image.LANCZOS  # type: ignore[attr-defined]
+else:
+  _BICUBIC = None
+  _LANCZOS = None
+
+
+def _require_pillow() -> None:
+  if Image is None or ImageDraw is None or ImageFont is None or ImageChops is None:
+    raise RuntimeError("Pillow 패키지가 필요합니다. `pip install -r requirements-yt.txt` 를 실행하세요.")
 
 
 # ---------------------------------------------------------------------------
@@ -257,6 +272,7 @@ _FONT_FALLBACKS: Dict[str, Tuple[str, ...]] = {
 @lru_cache(maxsize=128)
 def load_pretendard_font(size: int, preferred: str = FONT_BOLD) -> ImageFont.FreeTypeFont:
   """Pretendard 폰트를 로드한다. 파일이 없으면 지정된 대체 굵기 순서로 시도한다."""
+  _require_pillow()
   for name in _FONT_FALLBACKS.get(preferred, (preferred, FONT_BLACK)):
     path = FONT_DIR / name
     if path.is_file():
@@ -297,6 +313,7 @@ def count_tier_font_size(like_count: int) -> int:
 
 def fit_count_font(like_count: int) -> Tuple[ImageFont.FreeTypeFont, int]:
   """티어 크기에서 시작해 잉크 폭이 COUNT_MAX_WIDTH(500px) 이하가 될 때까지 4px 씩 줄인다."""
+  _require_pillow()
   text = f"{like_count:,}"
   scratch = ImageDraw.Draw(Image.new("L", (1, 1)))
   size = count_tier_font_size(like_count)
@@ -565,6 +582,7 @@ def build_like_thumbnail_image(like_count: int) -> Image.Image:
 
   글씨 0%, 흐린 하단 댓글 아이콘 0%(y=1480~1920 유튜브 제목 오버레이 보호), 1.35x 하트 + 초대형 숫자 + #FF0000 굵은 마커.
   """
+  _require_pillow()
   if isinstance(like_count, bool) or not isinstance(like_count, int) or like_count < 0:
     raise ValueError("like_count 는 0 이상의 정수여야 합니다.")
 
