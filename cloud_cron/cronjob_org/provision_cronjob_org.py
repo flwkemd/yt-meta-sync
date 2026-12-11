@@ -8,7 +8,7 @@
 동작:
   - 기존 잡 목록을 조회해 동일 제목 잡이 있으면 PATCH, 없으면 PUT 으로 2개 잡을 생성/갱신한다:
     1) theliar-ep08-quarter: Asia/Seoul 매시 00, 15, 30, 45분 정각 (ep08_throne_thumb.yml)
-    2) theliar-ep03-interval: 매 5분 (ep03_live_like.yml, respect_schedule=true → 10m→6h 봇 제어)
+    2) theliar-ep03-interval: 매 5분 (ep03_live_like.yml, respect_schedule=true → 5m→10m→15m→30m→1h→2h→3h→6h 봇 제어)
   - API 키/PAT 값은 출력하지 않는다.
 """
 

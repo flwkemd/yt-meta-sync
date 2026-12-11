@@ -28,6 +28,7 @@ async function dispatchWorkflow(env, workflowFile, inputs) {
 
 export default {
   async scheduled(event, env, ctx) {
+    // 00/15/30/45 정각에는 Cloudflare 가 두 cron 식을 각각 별도 이벤트(event.cron)로 호출하므로 상호 중복되지 않는다.
     const cron = event.cron || "";
     const tasks = [];
     if (cron === "0,15,30,45 * * * *") {
@@ -35,8 +36,12 @@ export default {
     } else if (cron === "*/5 * * * *") {
       tasks.push(dispatchWorkflow(env, "ep03_live_like.yml", { mode: "apply", respect_schedule: "true" }));
     } else {
-      tasks.push(dispatchWorkflow(env, "ep08_throne_thumb.yml", { mode: "apply", force: "false" }));
+      // 수동 테스트 등 cron 미지정 이벤트일 때만 현재 KST 분 기준으로 중복 없이 1회 분기
+      const minuteUtc = new Date(event.scheduledTime || Date.now()).getUTCMinutes();
       tasks.push(dispatchWorkflow(env, "ep03_live_like.yml", { mode: "apply", respect_schedule: "true" }));
+      if (minuteUtc % 15 === 0) {
+        tasks.push(dispatchWorkflow(env, "ep08_throne_thumb.yml", { mode: "apply", force: "false" }));
+      }
     }
     ctx.waitUntil(Promise.all(tasks));
   },

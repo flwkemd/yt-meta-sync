@@ -4,12 +4,12 @@
 #                     EP03_RUNTIME_STATE (원자적 상태 JSON — 비민감 수치/타임스탬프만)
 # - 저장소 Secrets  : YT_TOKEN_JSON (필수), YT_CLIENT_SECRET_JSON (선택), GH_PAT (선택: Repo Variable 실시간 갱신)
 # - 상태 저장: actions/cache 유실·롤백 제거 → runtime-state 브랜치(GITHUB_TOKEN) + Repo Variable(GH_PAT) 이중 원자 저장
-# - 주기 규칙: 벽시계 무관 상대 경과 주기 10분 → 30분 → 1시간 → 2시간 → 3시간 → 최대 6시간 (|Δ|==1 유지, |Δ|>=2 직전 1단계 단축)
+# - 주기 규칙: 벽시계 무관 상대 경과 주기 5분 → 10분 → 15분 → 30분 → 1시간 → 2시간 → 3시간 → 최대 6시간 (|Δ|==1 유지, |Δ|>=2 직전 1단계 단축)
 name: Ep 03 Live Like Title & Thumbnail Sync
 
 on:
   schedule:
-    - cron: '*/10 * * * *'
+    - cron: '*/5 * * * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -25,6 +25,10 @@ on:
         default: false
       respect_schedule:
         description: '계단식 대기 주기(최대 6시간) 준수 여부 (false: 즉시 강제 점검)'
+        type: boolean
+        default: false
+      reset_stepped:
+        description: '완료 후 주기를 Step 0 (5분/300초)으로 초기 리셋'
         type: boolean
         default: false
 
@@ -101,9 +105,12 @@ jobs:
           EP03_QUOTA_STATE_PATH: ${{ github.workspace }}/.ep03-state/quota_state.json
           EVENT_NAME: ${{ github.event_name }}
           INPUT_RESPECT: ${{ inputs.respect_schedule }}
+          INPUT_RESET_STEPPED: ${{ inputs.reset_stepped }}
         run: |
           set -euo pipefail
-          if [ "${EVENT_NAME}" = "schedule" ] || [ "${INPUT_RESPECT:-false}" = "true" ]; then
+          if [ "${INPUT_RESET_STEPPED:-false}" = "true" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          elif [ "${EVENT_NAME}" = "schedule" ] || [ "${INPUT_RESPECT:-false}" = "true" ]; then
             cd "${{ steps.locate.outputs.bot_root }}"
             python engine/ep03_live_like_bot.py --stepped --respect-schedule --precheck-only --skip-if-no-video-id
           else
@@ -137,6 +144,7 @@ jobs:
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_TITLE_ONLY: ${{ inputs.title_only }}
           INPUT_RESPECT: ${{ inputs.respect_schedule }}
+          INPUT_RESET_STEPPED: ${{ inputs.reset_stepped }}
         run: |
           set -euo pipefail
           if [ -z "${YT_TOKEN_JSON:-}" ]; then
@@ -158,6 +166,9 @@ jobs:
             fi
             if [ "${INPUT_RESPECT:-false}" = "true" ]; then
               FLAGS+=(--respect-schedule)
+            fi
+            if [ "${INPUT_RESET_STEPPED:-false}" = "true" ]; then
+              FLAGS+=(--reset-stepped)
             fi
           fi
 

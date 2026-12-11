@@ -5,7 +5,7 @@
  * - 1분 트리거(doTick) 1개만 등록하면 내부 PropertiesService 슬롯 잠금으로:
  *   1) Ep08: 매 15분 정각 슬롯(Math.floor(nowMs / 900000))당 정확히 1회 발화
  *      (Apps Script 가 15:00:40 이나 15:01:10 에 깨어나도 해당 정각 슬롯을 절대 누락하지 않음)
- *   2) Ep03: 직전 발화 후 580초(~10분) 경과 시마다 발화 (클라우드 precheck 가 10m→30m→1h→2h→3h→6h 제어)
+ *   2) Ep03: 직전 발화 후 270초(5분 주기 + GAS 1분 지터 여유) 경과 시마다 발화 (클라우드 precheck 가 5m→10m→15m→30m→1h→2h→3h→6h 제어)
  *
  * 설치(1회):
  * 1) https://script.google.com → 새 프로젝트 생성 후 본 코드 붙여넣기
@@ -50,9 +50,9 @@ function doTick() {
       props.setProperty('EP08_LAST_SLOT', String(currentSlot));
     }
 
-    // 2) Ep03: 시계 정각 무관 10분(~580초) 간격 체크 → 클라우드 precheck 가 10m→6h 제어
+    // 2) Ep03: 시계 정각 무관 5분(270초+GAS 1분 지터 여유) 간격 체크 → 클라우드 precheck 가 5m→6h 제어
     const lastEp03 = Number(props.getProperty('EP03_LAST_EPOCH') || '0');
-    if (nowSec - lastEp03 >= 580) {
+    if (nowSec - lastEp03 >= 270) {
       _ghDispatch('ep03_live_like.yml', { mode: 'apply', respect_schedule: 'true' });
       props.setProperty('EP03_LAST_EPOCH', String(nowSec));
     }

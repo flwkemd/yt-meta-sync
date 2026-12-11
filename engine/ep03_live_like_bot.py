@@ -110,11 +110,11 @@ DAEMON_FIRST_STEP_IDLE_THRESHOLD = 2  # 3분(180s) 구간 연속 2회 무변화 
 DAEMON_STEP_IDLE_THRESHOLD = 1        # 5분(300s)+ 구간 1회 무변화 후 다음 단계 확장
 MAX_DAEMON_PHASE_POLL_SEC = DAEMON_STEPPED_POLL_SECS[-1]  # (--daemon 전용) 최대 계단식 주기 상한: 1,800초 (30분)
 DEFAULT_DAEMON_FALLBACK_POLL_SEC = DAEMON_STEPPED_POLL_SECS[0]  # (--daemon 전용) 초기/시작 주기: 180초 (3분)
-CLOUD_STEPPED_POLL_SECS: Tuple[int, ...] = (600, 1800, 3600, 7200, 10800, 21600)  # 10분→30분→1시간→2시간→3시간→6시간
-CLOUD_FIRST_STEP_IDLE_THRESHOLD = 2   # 10분(600s) 구간 연속 2회 무변화 후 30분 확장
-CLOUD_STEP_IDLE_THRESHOLD = 1         # 30분(1800s)+ 구간 1회 무변화 후 다음 단계 확장 (최대 6시간=21,600s)
+CLOUD_STEPPED_POLL_SECS: Tuple[int, ...] = (300, 600, 900, 1800, 3600, 7200, 10800, 21600)  # 5분→10분→15분→30분→1시간→2시간→3시간→6시간
+CLOUD_FIRST_STEP_IDLE_THRESHOLD = 1   # 5분(300s) 구간 포함 Δ == 0 1회마다 +1단계 확장 (최대 6시간=21,600s)
+CLOUD_STEP_IDLE_THRESHOLD = 1         # 각 구간 1회 무변화 후 다음 단계 확장 (최대 6시간=21,600s)
 MAX_CLOUD_STEPPED_POLL_SEC = CLOUD_STEPPED_POLL_SECS[-1]  # (--stepped 클라우드 전용) 최대 21,600초 (6시간)
-CLOUD_CRON_GRACE_SEC = 60.0           # 10분(600s) 최소 간격 기준 지터 유예 (상대 경과 간격 누락 방지)
+CLOUD_CRON_GRACE_SEC = 50.0           # 5분(300s) 크론 지터(260~305s) 누락 방지 (target 300s 시 250s 이상 통과)
 DEFAULT_THUMB_CONSERVE_THRESHOLD = HARD_MAX_DAILY_QUOTA  # 레거시 호환용 (1:1 동기화 원칙으로 썸네일 단독 스킵 폐지)
 THUMB_CONSERVE_MIN_DELTA = 5
 THUMB_CONSERVE_RATIO_DIVISOR = 25
@@ -869,12 +869,12 @@ def compute_cloud_stepped_poll(
 ) -> Tuple[int, int, int]:
   """클라우드 cron(--stepped) 전용 최대 6시간 계단식 적응형 주기를 계산한다.
 
-  단계: 10분(600s) → 30분(1800s) → 1시간(3600s) → 2시간(7200s) → 3시간(10800s) → 6시간(21600s)
+  단계: 5분(300s) → 10분(600s) → 15분(900s) → 30분(1800s) → 1시간(3600s) → 2시간(7200s) → 3시간(10800s) → 6시간(21600s)
   반환: (new_step_idx, new_idle_streak, next_poll_sec)
   - 첫 점검(has_prev=False) : (cur_step, 0, CLOUD_STEPPED_POLL_SECS[cur_step])
-  - 급변(|delta| >= 2)     : max(0, cur_step - 1), streak=0 — 바로 직전 1단계로만 단축 (예: 6h → 3h)
+  - 급변(|delta| >= 2)     : max(0, cur_step - 1), streak=0 — 바로 직전 1단계로만 단축 (예: 6h → 3h, 10m → 5m)
   - 소폭(|delta| == 1)     : cur_step 유지, streak=0 — 현재 주기 단계 그대로 유지 (예: 6h → 6h)
-  - 무변화(delta == 0)     : 10분 구간 연속 2회, 30분+ 구간 1회 무변화 시 다음 단계 확장 (최대 6시간)
+  - 무변화(delta == 0)     : +1단계 확장 (최대 6시간=21,600s)
   """
   del thumb_synced
   max_idx = len(CLOUD_STEPPED_POLL_SECS) - 1
@@ -954,7 +954,7 @@ def should_skip_stepped_run(
   except (TypeError, ValueError):
     target_poll = CLOUD_STEPPED_POLL_SECS[0]
   target_poll = max(CLOUD_STEPPED_POLL_SECS[0], min(MAX_CLOUD_STEPPED_POLL_SEC, target_poll))
-  eff_grace = min(max(0.0, float(grace_sec)), target_poll * 0.15)
+  eff_grace = min(max(0.0, float(grace_sec)), target_poll * 0.20)
   required_wait = max(0.0, float(target_poll) - eff_grace)
   elapsed = float(now_epoch) - last_check
   if 0.0 <= elapsed < required_wait:
@@ -1442,6 +1442,7 @@ def sync_video_like_state(
   max_pace_cooldown_sec: Optional[int] = None,
   fixed_schedule_poll: bool = False,
   cloud_stepped_poll: bool = False,
+  reset_stepped: bool = False,
 ) -> Dict[str, Any]:
   """좋아요 수를 읽어 제목/썸네일을 동기화한다. 결과 요약 dict 를 반환한다.
 
@@ -1470,7 +1471,7 @@ def sync_video_like_state(
     "idle_streak": 0,
     "daemon_poll_step": 0,
     "cloud_poll_step": 0,
-    "next_poll_sec": BASE_POLL_SEC,
+    "next_poll_sec": (CLOUD_STEPPED_POLL_SECS[0] if cloud_stepped_poll else BASE_POLL_SEC),
     "units_used_this_run": 0,
     "writes": 0,
     "title_updated": False,
@@ -1584,28 +1585,37 @@ def sync_video_like_state(
         f"주기 단축: {prev_sec // 60}분({prev_sec}초) → {next_poll_sec // 60}분({next_poll_sec}초)"
       )
   elif cloud_stepped_poll:
-    prev_streak = int(state.get("idle_streak") or 0)
-    new_cstep, new_idle_streak, next_poll_sec = compute_cloud_stepped_poll(
-      like_delta,
-      cloud_prev_step,
-      prev_streak,
-      has_prev=(prev_value is not None),
-      thumb_synced=(prev_video_id == video_id and _get_last_thumb_likes(state) == display_count),
-    )
-    state["cloud_poll_step"] = new_cstep
-    result["cloud_poll_step"] = new_cstep
-    if prev_value is not None and new_cstep > cloud_prev_step:
-      prev_sec = CLOUD_STEPPED_POLL_SECS[cloud_prev_step]
-      print(
-        f"[{ts}] [클라우드 계단식 주기] 무변화 {prev_streak + 1}회 확인 → "
-        f"주기 확장: {prev_sec // 60}분({prev_sec:,}초) → {next_poll_sec // 60}분({next_poll_sec:,}초)"
+    if reset_stepped:
+      cloud_prev_step = 0
+      new_cstep = 0
+      new_idle_streak = 0
+      next_poll_sec = CLOUD_STEPPED_POLL_SECS[0]
+      state["cloud_poll_step"] = new_cstep
+      result["cloud_poll_step"] = new_cstep
+      print(f"[{ts}] [클라우드 계단식 주기] 초기 첫 세팅 Step 0 ({next_poll_sec // 60}분/{next_poll_sec}초) 리셋 완료")
+    else:
+      prev_streak = int(state.get("idle_streak") or 0)
+      new_cstep, new_idle_streak, next_poll_sec = compute_cloud_stepped_poll(
+        like_delta,
+        cloud_prev_step,
+        prev_streak,
+        has_prev=(prev_value is not None),
+        thumb_synced=(prev_video_id == video_id and _get_last_thumb_likes(state) == display_count),
       )
-    elif prev_value is not None and new_cstep < cloud_prev_step:
-      prev_sec = CLOUD_STEPPED_POLL_SECS[cloud_prev_step]
-      print(
-        f"[{ts}] [클라우드 계단식 주기] 좋아요 급변 {like_delta:+d} (|Δ| >= {SURGE_MIN_DELTA}) → "
-        f"1단계 단축: {prev_sec // 60}분({prev_sec:,}초) → {next_poll_sec // 60}분({next_poll_sec:,}초)"
-      )
+      state["cloud_poll_step"] = new_cstep
+      result["cloud_poll_step"] = new_cstep
+      if prev_value is not None and new_cstep > cloud_prev_step:
+        prev_sec = CLOUD_STEPPED_POLL_SECS[cloud_prev_step]
+        print(
+          f"[{ts}] [클라우드 계단식 주기] 무변화 {prev_streak + 1}회 확인 → "
+          f"주기 확장: {prev_sec // 60}분({prev_sec:,}초) → {next_poll_sec // 60}분({next_poll_sec:,}초)"
+        )
+      elif prev_value is not None and new_cstep < cloud_prev_step:
+        prev_sec = CLOUD_STEPPED_POLL_SECS[cloud_prev_step]
+        print(
+          f"[{ts}] [클라우드 계단식 주기] 좋아요 급변 {like_delta:+d} (|Δ| >= {SURGE_MIN_DELTA}) → "
+          f"1단계 단축: {prev_sec // 60}분({prev_sec:,}초) → {next_poll_sec // 60}분({next_poll_sec:,}초)"
+        )
   else:
     if prev_value is not None and abs(like_delta) >= SURGE_MIN_DELTA:
       existing_surge = _optional_float(state.get("surge_until_epoch")) or 0.0
@@ -2132,9 +2142,11 @@ def build_parser() -> argparse.ArgumentParser:
   loop_group.add_argument("--daemon", action="store_true",
                           help="로컬 상주 데몬 (3분→30분 계단식, 24시간 무제한)")
   loop_group.add_argument("--stepped", action="store_true",
-                          help="클라우드 단발성 최대 6시간(15m→30m→1h→2h→3h→6h) 계단식 적응형 주기")
+                          help="클라우드 단발성 최대 6시간(5m→10m→15m→30m→1h→2h→3h→6h) 계단식 적응형 주기")
   parser.add_argument("--respect-schedule", action="store_true",
                       help="--stepped 전용: quota_state 의 last_check_epoch + next_poll_sec 미도래 시 API 0 units 스킵")
+  parser.add_argument("--reset-stepped", action="store_true",
+                      help="--stepped 전용: 완료 후 cloud_poll_step=0(5분/300초)으로 초기 리셋")
   parser.add_argument("--precheck-only", action="store_true",
                       help="Google SDK/API 호출 없이 스케줄·쿼터 사전 점검만 수행하고 종료 (GITHUB_OUTPUT 지원)")
   parser.add_argument("--poll-sec", type=int, default=DEFAULT_DAEMON_POLL_SEC,
@@ -2194,6 +2206,7 @@ def main(argv: Optional[list] = None) -> int:
   daemon = bool(args.daemon)
   stepped = bool(args.stepped)
   respect_schedule = bool(args.respect_schedule)
+  reset_stepped = bool(args.reset_stepped)
   precheck_only = bool(args.precheck_only)
 
   if precheck_only:
@@ -2201,6 +2214,10 @@ def main(argv: Optional[list] = None) -> int:
     quota_limit = resolve_quota_limit()
     now = time.time()
     state = load_quota_state(state_path, now)
+    if reset_stepped:
+      print("[precheck] --reset-stepped 요청 — 즉시 실행합니다.")
+      _write_github_output("should_run", "true")
+      return 0
     if respect_schedule:
       skip, reason = should_skip_stepped_run(state, video_id, now, quota_limit=quota_limit)
       print(f"[precheck] {reason}")
@@ -2264,7 +2281,7 @@ def main(argv: Optional[list] = None) -> int:
       print(f"[adaptive] {reason}")
       if skip:
         return 0
-    if respect_schedule:
+    if respect_schedule and not reset_stepped:
       skip, reason = should_skip_stepped_run(pre_state, video_id, now, quota_limit=quota_limit)
       print(f"[stepped] {reason}")
       if skip:
@@ -2312,6 +2329,7 @@ def main(argv: Optional[list] = None) -> int:
             adaptive_cooldown=stepped,
             max_pace_cooldown_sec=resolve_max_pace_cooldown_sec(),
             cloud_stepped_poll=stepped,
+            reset_stepped=reset_stepped,
           )
     except HttpError as exc:
       if is_quota_exceeded_http_error(exc):
