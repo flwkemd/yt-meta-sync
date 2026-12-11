@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Archived backup template (disabled on macOS in favor of 24/7 Cloudflare Workers cron) -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.theliarkr.ep08-quarter</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>$HOME/Library/Application Support/theliar-sync/ep08_quarter_trigger.sh</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict><key>Minute</key><integer>0</integer></dict>
+    <dict><key>Minute</key><integer>15</integer></dict>
+    <dict><key>Minute</key><integer>30</integer></dict>
+    <dict><key>Minute</key><integer>45</integer></dict>
+  </array>
+  <key>ProcessType</key>
+  <string>Standard</string>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>StandardOutPath</key>
+  <string>$HOME/Library/Logs/theliar-ep08-quarter-launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>$HOME/Library/Logs/theliar-ep08-quarter-launchd.log</string>
+</dict>
+</plist>
