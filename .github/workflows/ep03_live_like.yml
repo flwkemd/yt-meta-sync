@@ -1,15 +1,14 @@
 # 더라이어(@theliarkr) Ep 03 — 실시간 좋아요 수 제목 + C안 쇼츠 하트 UI 썸네일 1:1 클라우드 동기화
-# - 저장소 Variables: EP03_VIDEO_ID (필수), YT_DAILY_QUOTA_LIMIT (기본 3000), EP03_TITLE_TEMPLATE,
-#                     EP03_VIRAL_PACE_THRESHOLD (기본 2000), EP03_MAX_PACE_COOLDOWN_SEC (기본 1800)
-# - 저장소 Secrets  : YT_TOKEN_JSON (필수), YT_CLIENT_SECRET_JSON (선택)
-# - 쿼터 상태 파일(.ep03-state/quota_state.json)은 actions/cache 로 실행 간 유지하며,
-#   시계 정각과 무관하게 경과 간격 무변화 시 10분 → 30분 → 1시간 → 2시간 → 3시간 → 최대 6시간(21,600초)까지 계단식으로 확장한다.
-# - schedule 실행 시에는 pip install 전에 stdlib precheck 를 먼저 수행해 대기 중인 슬롯은 API 0 units 로 즉시 종료한다.
+# - 저장소 Variables: EP03_VIDEO_ID (필수), YT_DAILY_QUOTA_LIMIT (기본 3500), EP03_TITLE_TEMPLATE,
+#                     EP03_VIRAL_PACE_THRESHOLD (기본 2800), EP03_MAX_PACE_COOLDOWN_SEC (기본 1800),
+#                     EP03_RUNTIME_STATE (원자적 상태 JSON — 비민감 수치/타임스탬프만)
+# - 저장소 Secrets  : YT_TOKEN_JSON (필수), YT_CLIENT_SECRET_JSON (선택), GH_PAT (선택: Repo Variable 실시간 갱신)
+# - 상태 저장: actions/cache 유실·롤백 제거 → runtime-state 브랜치(GITHUB_TOKEN) + Repo Variable(GH_PAT) 이중 원자 저장
+# - 주기 규칙: 벽시계 무관 상대 경과 주기 10분 → 30분 → 1시간 → 2시간 → 3시간 → 최대 6시간 (|Δ|==1 유지, |Δ|>=2 직전 1단계 단축)
 name: Ep 03 Live Like Title & Thumbnail Sync
 
 on:
   schedule:
-    # 정각(00/15/30/45)과 분리된 10분 간격 체크 (last_check_epoch + next_poll_sec 미도달 시 API 0 units 스킵)
     - cron: '*/10 * * * *'
   workflow_dispatch:
     inputs:
@@ -34,7 +33,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   sync:
@@ -67,38 +66,45 @@ jobs:
           cache: 'pip'
           cache-dependency-path: '**/requirements-yt.txt'
 
-      - name: Restore quota state
+      - name: Locate bot root
+        id: locate
         if: steps.guard.outputs.should_run == 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: .ep03-state
-          key: ep03-quota-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            ep03-quota-
+        run: |
+          set -euo pipefail
+          if [ -f "engine/ep03_live_like_bot.py" ]; then
+            echo "bot_root=." >> "$GITHUB_OUTPUT"
+          elif [ -f "round-studio/engine/ep03_live_like_bot.py" ]; then
+            echo "bot_root=round-studio" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::engine/ep03_live_like_bot.py 를 찾을 수 없습니다."
+            exit 1
+          fi
+
+      - name: Restore runtime state (Repo Var + runtime-state branch)
+        if: steps.guard.outputs.should_run == 'true'
+        env:
+          EP03_RUNTIME_STATE: ${{ vars.EP03_RUNTIME_STATE }}
+          GH_VARS_TOKEN: ${{ secrets.GH_PAT }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd "${{ steps.locate.outputs.bot_root }}"
+          python engine/cloud_state.py pull --bot ep03 --out "${{ github.workspace }}/.ep03-state/quota_state.json"
 
       - name: Precheck — 6시간 계단식 주기 & 쿼터 (0 API units)
         id: precheck
         if: steps.guard.outputs.should_run == 'true'
         env:
           EP03_VIDEO_ID: ${{ vars.EP03_VIDEO_ID }}
-          YT_DAILY_QUOTA_LIMIT: ${{ vars.YT_DAILY_QUOTA_LIMIT || '3000' }}
+          YT_DAILY_QUOTA_LIMIT: ${{ vars.YT_DAILY_QUOTA_LIMIT || '3500' }}
           EP03_QUOTA_STATE_PATH: ${{ github.workspace }}/.ep03-state/quota_state.json
           EVENT_NAME: ${{ github.event_name }}
           INPUT_RESPECT: ${{ inputs.respect_schedule }}
         run: |
           set -euo pipefail
-          if [ -f "engine/ep03_live_like_bot.py" ]; then
-            BOT_ROOT="."
-          elif [ -f "round-studio/engine/ep03_live_like_bot.py" ]; then
-            BOT_ROOT="round-studio"
-          else
-            echo "::error::engine/ep03_live_like_bot.py 를 찾을 수 없습니다."
-            exit 1
-          fi
-          echo "bot_root=${BOT_ROOT}" >> "$GITHUB_OUTPUT"
-
           if [ "${EVENT_NAME}" = "schedule" ] || [ "${INPUT_RESPECT:-false}" = "true" ]; then
-            cd "${BOT_ROOT}"
+            cd "${{ steps.locate.outputs.bot_root }}"
             python engine/ep03_live_like_bot.py --stepped --respect-schedule --precheck-only --skip-if-no-video-id
           else
             echo "should_run=true" >> "$GITHUB_OUTPUT"
@@ -122,9 +128,9 @@ jobs:
           YT_CLIENT_SECRET_JSON: ${{ secrets.YT_CLIENT_SECRET_JSON }}
           YT_TOKEN_JSON: ${{ secrets.YT_TOKEN_JSON }}
           EP03_VIDEO_ID: ${{ vars.EP03_VIDEO_ID }}
-          YT_DAILY_QUOTA_LIMIT: ${{ vars.YT_DAILY_QUOTA_LIMIT || '3000' }}
+          YT_DAILY_QUOTA_LIMIT: ${{ vars.YT_DAILY_QUOTA_LIMIT || '3500' }}
           EP03_TITLE_TEMPLATE: ${{ vars.EP03_TITLE_TEMPLATE }}
-          EP03_VIRAL_PACE_THRESHOLD: ${{ vars.EP03_VIRAL_PACE_THRESHOLD || '2000' }}
+          EP03_VIRAL_PACE_THRESHOLD: ${{ vars.EP03_VIRAL_PACE_THRESHOLD || '2800' }}
           EP03_MAX_PACE_COOLDOWN_SEC: ${{ vars.EP03_MAX_PACE_COOLDOWN_SEC || '1800' }}
           EP03_QUOTA_STATE_PATH: ${{ github.workspace }}/.ep03-state/quota_state.json
           EVENT_NAME: ${{ github.event_name }}
@@ -155,13 +161,16 @@ jobs:
             fi
           fi
 
-          cd "${{ steps.precheck.outputs.bot_root }}"
+          cd "${{ steps.locate.outputs.bot_root }}"
           python engine/ep03_live_like_bot.py "${FLAGS[@]}"
 
-      - name: Save quota state
+      - name: Persist runtime state (Repo Var + runtime-state branch)
         if: always() && steps.guard.outputs.should_run == 'true' && steps.precheck.outputs.should_run == 'true'
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: .ep03-state
-          key: ep03-quota-${{ github.run_id }}-${{ github.run_attempt }}
+        env:
+          GH_VARS_TOKEN: ${{ secrets.GH_PAT }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd "${{ steps.locate.outputs.bot_root }}"
+          python engine/cloud_state.py push --bot ep03 --in "${{ github.workspace }}/.ep03-state/quota_state.json"

@@ -155,6 +155,7 @@ VIDEO_TRACKING_DEFAULTS: Dict[str, Any] = {
   "cloud_poll_step": 0,
   "next_poll_sec": BASE_POLL_SEC,
   "surge_until_epoch": 0.0,
+  "cooldown_until_epoch": 0.0,
   "last_write_epoch": None,
 }
 
@@ -924,6 +925,14 @@ def should_skip_stepped_run(
       "PT 자정 초기화까지 API 0 units 로 건너뜁니다."
     )
 
+  cooldown_until = _optional_float(state.get("cooldown_until_epoch")) or 0.0
+  if cooldown_until > float(now_epoch):
+    rem = cooldown_until - float(now_epoch)
+    if rem > min(float(grace_sec), 30.0):
+      return True, (
+        f"쿼터 보호 쓰기 쿨다운 대기 중 (남은 {rem:.0f}초) — API 0 units 로 건너뜁니다."
+      )
+
   last_like = state.get("last_like_count")
   last_thumb = _get_last_thumb_likes(state)
   if last_like is not None:
@@ -968,6 +977,7 @@ def compute_viral_write_pacing(
   like_delta: int = 0,
   adaptive_cooldown: bool = False,
   max_cooldown_sec: Optional[int] = None,
+  poll_floor_sec: int = MAX_IDLE_POLL_SEC,
 ) -> Dict[str, Any]:
   """최후 쿼터 안전망 (당일 누적 사용량 >= viral_threshold 이상일 때 작동).
 
@@ -979,7 +989,8 @@ def compute_viral_write_pacing(
   limit = min(int(quota_limit), HARD_MAX_DAILY_QUOTA)
   used = int(units_used)
   seconds_left = seconds_until_pt_midnight(now_epoch)
-  reserved_reads = max(0, int(math.ceil(seconds_left / float(MAX_IDLE_POLL_SEC))))
+  eff_poll_floor = max(60, int(poll_floor_sec))
+  reserved_reads = max(0, int(math.ceil(seconds_left / float(eff_poll_floor))))
   headroom = limit - used - reserved_reads
   quota_tier_active = used >= int(viral_threshold)
   cooldown_cap = MAX_PACE_COOLDOWN_SEC if max_cooldown_sec is None else max(0, int(max_cooldown_sec))
@@ -1068,6 +1079,7 @@ def _sanitize_tracking_fields(state: Dict[str, Any]) -> None:
   state["last_check_epoch"] = _optional_float(state.get("last_check_epoch"))
   state["last_write_epoch"] = _optional_float(state.get("last_write_epoch"))
   state["surge_until_epoch"] = _optional_float(state.get("surge_until_epoch")) or 0.0
+  state["cooldown_until_epoch"] = _optional_float(state.get("cooldown_until_epoch")) or 0.0
   try:
     state["last_like_delta"] = int(state.get("last_like_delta") or 0)
   except (TypeError, ValueError):
@@ -1518,12 +1530,24 @@ def sync_video_like_state(
   if like_count == 0:
     print(f"[{ts}] [안내] likeCount=0 → 콜드스타트 하한선 적용: 최소 '{display_count}개 / ♥ {display_count}' 유지")
 
-  # 2-1) 점검 텔레메트리 + 예약 시각(publishAt) 감지 + Auto-Surge
+  # 2-1) 점검 텔레메트리 + 라이브 제목 기반 Self-Healing 복구 + 예약 시각(publishAt) 감지
+  current_title = snippet.get("title", "")
+  title_match = TITLE_COUNT_PATTERN.search(current_title)
+  current_title_count: Optional[int] = None
+  if title_match:
+    try:
+      current_title_count = int(title_match.group(1).replace(",", ""))
+    except ValueError:
+      current_title_count = None
+
   prev_like_count = state.get("last_like_count")
   try:
     prev_value: Optional[int] = int(prev_like_count) if prev_like_count is not None else None
   except (TypeError, ValueError):
     prev_value = None
+  if prev_value is None and current_title_count is not None:
+    prev_value = current_title_count
+    print(f"[{ts}] [Self-Heal] 상태 변수 부재 — 라이브 제목에서 직전 좋아요 수({current_title_count:,}) 자동 복원")
   like_delta = like_count - prev_value if prev_value is not None else 0
   result["like_delta"] = like_delta
   sched_publish_at = status_obj.get("publishAt")
@@ -1608,14 +1632,6 @@ def sync_video_like_state(
 
   # 3) 목표 제목 및 제목/썸네일 갱신 필요 여부 분리 판별 (상승·하락 양방향 + last_thumb_likes Self-Healing)
   target_title = format_target_title(display_count, template)
-  current_title = snippet.get("title", "")
-  title_match = TITLE_COUNT_PATTERN.search(current_title)
-  current_title_count: Optional[int] = None
-  if title_match:
-    try:
-      current_title_count = int(title_match.group(1).replace(",", ""))
-    except ValueError:
-      current_title_count = None
   title_has_target_token = (current_title == target_title) or (current_title_count == display_count)
   title_needs_update = not title_has_target_token
   last_thumb_val = _get_last_thumb_likes(state)
@@ -1633,6 +1649,7 @@ def sync_video_like_state(
     print(f"[{ts}] [No change] likeCount={like_count:,} (표시={display_count:,}) | 제목·썸네일 동일(last_thumb_likes={last_thumb_val}) | "
           f"1 unit 사용, 쓰기 0회 (오늘 {state['units_used']}/{limit}{step_note})")
     state["last_title"] = current_title
+    state["cooldown_until_epoch"] = 0.0
     save_quota_state(state_file, state)
     result["status"] = "no_change"
     return result
@@ -1654,6 +1671,7 @@ def sync_video_like_state(
     like_delta=like_delta,
     adaptive_cooldown=adaptive_cooldown,
     max_cooldown_sec=max_pace_cooldown_sec,
+    poll_floor_sec=(CLOUD_STEPPED_POLL_SECS[0] if cloud_stepped_poll else MAX_IDLE_POLL_SEC),
   )
   result["pacing"] = pacing
   if pacing["active"] and (title_needs_update or thumb_eligible):
@@ -1696,6 +1714,8 @@ def sync_video_like_state(
 
   # 6-1) Tier 3 쓰기 쿨다운: 읽기(텔레메트리)는 이미 저장됨, 쓰기만 다음 점검으로 미룬다
   if pacing["should_wait"]:
+    state["cooldown_until_epoch"] = now + float(pacing["wait_sec"])
+    save_quota_state(state_file, state)
     print(f"[{ts}] [write_cooldown] 직전 쓰기 후 {pacing['elapsed_since_write']:.0f}초 < "
           f"{pacing['min_write_interval_sec']}초 — 1:1 쓰기를 건너뜁니다 ({pacing['wait_sec']:.0f}초 후 최신 숫자로 반영). "
           f"likeCount={like_count:,} (표시={display_count:,}, 오늘 {state['units_used']}/{limit})")
@@ -1797,6 +1817,9 @@ def sync_video_like_state(
     result["idle_streak"] = 0
     result["next_poll_sec"] = poll_keep
     save_quota_state(state_file, state)
+
+  state["cooldown_until_epoch"] = 0.0
+  save_quota_state(state_file, state)
 
   step_note = (
     f" | 다음 점검 {int(state.get('next_poll_sec') or CLOUD_STEPPED_POLL_SECS[0]) // 60}분(step {int(state.get('cloud_poll_step') or 0)})"

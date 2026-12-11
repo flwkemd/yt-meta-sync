@@ -33,10 +33,11 @@ import os
 import secrets
 import stat
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
-from google.auth.exceptions import GoogleAuthError, RefreshError
+from google.auth.exceptions import GoogleAuthError, RefreshError, TransportError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -358,14 +359,32 @@ def get_credentials(
     return creds
 
   if creds is not None and creds.refresh_token:
-    try:
-      creds.refresh(Request())
-    except RefreshError:
-      # 토큰이 폐기/만료되어 refresh 불가 → 재인증 필요
-      creds = None
-    else:
+    refresh_err: Exception | None = None
+    for attempt in range(2):
+      try:
+        creds.refresh(Request())
+        refresh_err = None
+        break
+      except TransportError as exc:
+        refresh_err = exc
+        if attempt == 0:
+          time.sleep(1.5)
+          continue
+      except RefreshError as exc:
+        refresh_err = exc
+        break
+    if refresh_err is None:
       save_token_atomic(token_file, creds)
       return creds
+    if isinstance(refresh_err, TransportError):
+      raise refresh_err
+    # 토큰이 폐기/만료되어 refresh 불가 → 재인증 필요
+    if not interactive:
+      raise RuntimeError(
+        "YouTube OAuth refresh_token 이 만료·철회되었거나 클라이언트 시크릿과 불일치합니다. "
+        "로컬에서 `.venv/bin/python engine/yt_auth.py --auth-only` 로 재인증 후 GitHub Secret(YT_TOKEN_JSON)을 갱신하세요."
+      ) from None
+    creds = None
 
   if not interactive:
     raise RuntimeError(

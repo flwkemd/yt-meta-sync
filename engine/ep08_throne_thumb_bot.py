@@ -46,7 +46,14 @@ try:
 except ImportError:  # pragma: no cover
   fcntl = None  # type: ignore[assignment]
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+try:
+  from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+except ImportError:  # --precheck-only 는 Pillow 설치 전 stdlib 만으로 실행 가능해야 한다
+  Image = None  # type: ignore[assignment]
+  ImageChops = None  # type: ignore[assignment]
+  ImageDraw = None  # type: ignore[assignment]
+  ImageFilter = None  # type: ignore[assignment]
+  ImageFont = None  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
 # 경로 및 상수
@@ -69,7 +76,7 @@ COST_COMMENT_THREADS_LIST = 1
 COST_COMMENT_INSERT = 50
 COST_THUMBNAILS_SET = 50
 HARD_MAX_DAILY_QUOTA = 10000
-DEFAULT_DAILY_QUOTA_LIMIT = 6500
+DEFAULT_DAILY_QUOTA_LIMIT = 5500
 QUOTA_TIMEZONE = "America/Los_Angeles"
 KST_TIMEZONE = timezone(timedelta(hours=9))
 QUOTA_EXCEEDED_REASONS = frozenset({"quotaExceeded", "dailyLimitExceeded"})
@@ -77,8 +84,11 @@ DEFAULT_COMMENT_REL = "runs/ep08_thumbnail_owner/ep08_comment_text.txt"
 
 QUARTER_HOUR_SEC = 900
 WAKEUP_OFFSET_SEC = 2.0
+EDIT_GRACE_SEC = 2.0
+BOUNDARY_EARLY_ALIGN_WINDOW_SEC = 20.0
+BOUNDARY_ALIGN_TARGET_OFFSET_SEC = 3.0
 COMMENT_PAGE_SIZE = 50
-MAX_COMMENT_PAGES_ON_BURST = 3
+MAX_COMMENT_PAGES_ON_BURST = 5
 
 VIDEO_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{11}$")
 URL_PATTERNS = (
@@ -121,7 +131,7 @@ AVATAR_PALETTES: Tuple[List[Tuple[int, int, int]], ...] = (
   [(235, 76, 98), (118, 30, 44), (252, 148, 166), (74, 18, 28)],
 )
 
-# 영상별 추적 상태 기본값
+# 영상별 추적 상태 기본값 (개인정보·댓글 본문·핸들 절대 비저장 — ID/해시/타임스탬프만 저장)
 VIDEO_TRACKING_DEFAULTS: Dict[str, Any] = {
   "last_video_id": None,
   "last_privacy_status": None,
@@ -131,9 +141,7 @@ VIDEO_TRACKING_DEFAULTS: Dict[str, Any] = {
   "last_check_epoch": None,
   "last_write_epoch": None,
   "last_winner_comment_id": None,
-  "last_winner_author": None,
-  "last_winner_handle_prefix": None,
-  "last_winner_text": None,
+  "last_winner_render_hash": None,
   "last_winner_effective_time": None,
   "total_swaps": 0,
   "initial_comment_done": False,
@@ -144,9 +152,10 @@ VIDEO_TRACKING_DEFAULTS: Dict[str, Any] = {
 # 세이프티 필터 패턴 (욕설·비속어·성인·도박·불법 홍보·정치 혐오·URL·PII·제어문자)
 # ---------------------------------------------------------------------------
 
-# 제어문자 (\n, \r, \t 외 비인쇄 제어문자)
+# 제어문자 (\n, \r, \t 외 비인쇄 제어문자) 및 Bidi 위변조 문자
 DANGEROUS_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
-ZERO_WIDTH_CHARS_RE = re.compile(r"[\u200b-\u200f\u2028\u2029\u2060-\u206f\ufeff\u00ad]")
+BIDI_OVERRIDE_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
+ZERO_WIDTH_CHARS_RE = re.compile(r"[\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\ufeff\u00ad]")
 VARIATION_AND_JOINER_RE = re.compile(r"[\ufe0e\ufe0f\u200d\u20e3\U0001f3fb-\U0001f3ff]")
 
 URL_SPAM_RE = re.compile(
@@ -174,8 +183,9 @@ ADULT_OBSCENE_RE = re.compile(
 )
 
 PROFANITY_DIRECT_RE = re.compile(
-  r"(시발|씨발|씨팔|시팔|시펄|씨펄|씨벌|시벌|씨바|(?<![가-힣])시바(?![라루견스])|ㅅㅂ|ㅆㅂ|ㅅㅍ|ㅅ1발|씨1발|"
-  r"병신|빙신|ㅂㅅ|개새끼|개세끼|개자식|새끼(?!손가락|고양이|강아지|거북|줄)|쉐끼|쌍놈|쌍년|"
+  r"(시발|씨발|씨팔|시팔|시펄|씨펄|씨벌|시벌|씨바|(?<![가-힣])시바(?![라루견스])|쓰발|ㅆㅣ발|씨8|시8|ㅅㅂ|ㅆㅂ|ㅅㅍ|ㅅ1발|씨1발|"
+  r"[수쑤슈][카캬까꺄]\s*[브블뿔][럇략랸]|(?:suka|cyka)\s*blyat|blyat|"
+  r"병신|빙신|ㅂㅅ|개새끼|개세끼|개자식|개년|창년|새끼(?!손가락|고양이|강아지|거북|줄)|쉐끼|쌍놈|쌍년|"
   r"미친놈|미친년|미친새끼|ㅁㅊ|존나|졸라|ㅈㄴ|느금마|느금|ㄴㄱㅁ|니애미|니애비|애미뒤|애비뒤|"
   r"(?<![가-힣])애미(?![가-힣])|(?<![가-힣])애비(?![가-힣])|엠창|앰창|엠생|패드립|"
   r"지랄|ㅈㄹ|염병|옘병|호로새끼|호로자식|찐따|한남충|한녀|김치녀|맘충|틀딱|급식충|"
@@ -187,7 +197,7 @@ PROFANITY_DIRECT_RE = re.compile(
 
 # 공백/특수문자 우회 탐지용 (오탐 방지를 위해 다음절 핵심 금칙어 + 영문만)
 PROFANITY_COLLAPSED_RE = re.compile(
-  r"(씨발|씨팔|시팔|병신|빙신|개새끼|개세끼|느금마|니애미|니애비|엠창|앰창|좆같|창녀|"
+  r"(씨발|씨팔|시팔|[수쑤슈][카캬까꺄][브블뿔][럇략랸]|병신|빙신|개새끼|개세끼|개년|창년|느금마|니애미|니애비|엠창|앰창|좆같|창녀|"
   r"f+u+c+k|b+i+t+c+h|n+i+g+g+e+r|f+a+g+g+o+t|c+u+n+t|a+s+s+h+o+l+e|p+o+r+n)",
   re.IGNORECASE,
 )
@@ -424,6 +434,12 @@ def reset_video_tracking(state: Dict[str, Any]) -> None:
   state.update(dict(VIDEO_TRACKING_DEFAULTS))
 
 
+def compute_winner_render_hash(comment_id: str, handle_prefix: str, display_text: str) -> str:
+  """댓글 내용·핸들을 평문으로 저장하지 않고 썸네일 동일성만 검증하기 위한 16자리 해시."""
+  payload = f"{comment_id}\n{handle_prefix}\n{display_text}".encode("utf-8")
+  return hashlib.sha256(payload).hexdigest()[:16]
+
+
 def load_quota_state(path: Path, now_epoch: Optional[float] = None) -> Dict[str, Any]:
   today = quota_today(now_epoch)
   state: Dict[str, Any] = {"date": today, "quota_timezone": QUOTA_TIMEZONE, "units_used": 0}
@@ -438,6 +454,12 @@ def load_quota_state(path: Path, now_epoch: Optional[float] = None) -> Dict[str,
   for key in VIDEO_TRACKING_DEFAULTS:
     if key in saved:
       state[key] = saved[key]
+  if not state.get("last_winner_render_hash"):
+    legacy_cid = str(saved.get("last_winner_comment_id") or "").strip()
+    legacy_hp = saved.get("last_winner_handle_prefix")
+    legacy_txt = saved.get("last_winner_text")
+    if legacy_cid and isinstance(legacy_hp, str) and isinstance(legacy_txt, str):
+      state["last_winner_render_hash"] = compute_winner_render_hash(legacy_cid, legacy_hp, legacy_txt)
   if saved.get("date") == today:
     try:
       state["units_used"] = max(0, int(saved.get("units_used", 0)))
@@ -449,10 +471,16 @@ def load_quota_state(path: Path, now_epoch: Optional[float] = None) -> Dict[str,
 def save_quota_state(path: Path, state: Dict[str, Any]) -> None:
   path = Path(path)
   path.parent.mkdir(parents=True, exist_ok=True)
+  # 개인정보·댓글 본문·핸들 평문 키는 절대 디스크/변수에 기록하지 않는다
+  sanitized = {
+    k: v
+    for k, v in state.items()
+    if k not in ("last_winner_author", "last_winner_handle_prefix", "last_winner_text")
+  }
   tmp_path = path.parent / f".{path.name}.{secrets.token_hex(6)}.tmp"
   try:
     with tmp_path.open("w", encoding="utf-8") as handle:
-      json.dump(state, handle, ensure_ascii=False, indent=2)
+      json.dump(sanitized, handle, ensure_ascii=False, indent=2)
       handle.flush()
       os.fsync(handle.fileno())
     os.replace(str(tmp_path), str(path))
@@ -632,8 +660,14 @@ def verify_theliar_channel(youtube: Any, expected_channel_id: str = EXPECTED_CHA
 # ---------------------------------------------------------------------------
 
 
+def _require_pillow() -> None:
+  if Image is None or ImageDraw is None or ImageFont is None or ImageChops is None or ImageFilter is None:
+    raise RuntimeError("Pillow 패키지가 필요합니다. `pip install -r requirements-yt.txt` 를 실행하세요.")
+
+
 @lru_cache(maxsize=64)
-def load_font(filename: str, size: int) -> ImageFont.FreeTypeFont:
+def load_font(filename: str, size: int) -> Any:
+  _require_pillow()
   path = FONT_DIR / filename
   if not path.is_file():
     raise FileNotFoundError(f"폰트 파일을 찾을 수 없습니다: {path.name}")
@@ -694,7 +728,12 @@ def evaluate_comment_safety(raw_text: str, raw_author: str = "") -> Tuple[bool, 
   """댓글 본문 + 작성자 핸들 세이프티 검사. 통과 시 (True, 'OK'), 차단 시 (False, 사유코드)."""
   if not isinstance(raw_text, str):
     return False, "INVALID_TYPE"
-  if DANGEROUS_CONTROL_CHARS_RE.search(raw_text) or DANGEROUS_CONTROL_CHARS_RE.search(raw_author or ""):
+  if (
+    DANGEROUS_CONTROL_CHARS_RE.search(raw_text)
+    or DANGEROUS_CONTROL_CHARS_RE.search(raw_author or "")
+    or BIDI_OVERRIDE_RE.search(raw_text)
+    or BIDI_OVERRIDE_RE.search(raw_author or "")
+  ):
     return False, "CONTROL_CHAR"
 
   normalized = unicodedata.normalize("NFC", raw_text)
@@ -795,6 +834,7 @@ def _truncate_comment_text(text: str, max_chars: int = MAX_COMMENT_CHARS_BEFORE_
 
 def smart_wrap_comment_lines(text: str, max_width: int = TEXT_MAX_WIDTH) -> List[str]:
   """통과한 댓글 텍스트를 1~4줄로 스마트 줄바꿈한다 (폭 초과 시 단어·음절 단위 자동 분할)."""
+  _require_pillow()
   cleaned = sanitize_for_pillow(text, "Pretendard-Bold.otf")
   if not cleaned:
     raise ValueError("렌더링할 유효한 댓글 텍스트가 없습니다.")
@@ -856,7 +896,7 @@ def smart_wrap_comment_lines(text: str, max_width: int = TEXT_MAX_WIDTH) -> List
 
 
 def parse_comment_candidates(items: Sequence[Dict[str, Any]]) -> List[CommentCandidate]:
-  """commentThreads.list items 를 CommentCandidate 리스트로 변환한다."""
+  """commentThreads.list items 를 CommentCandidate 리스트로 변환한다 (publishedAt 기준 정렬)."""
   candidates: List[CommentCandidate] = []
   for idx, item in enumerate(items):
     top = (item.get("snippet") or {}).get("topLevelComment") or {}
@@ -866,7 +906,7 @@ def parse_comment_candidates(items: Sequence[Dict[str, Any]]) -> List[CommentCan
       continue
     published_dt = parse_iso8601_utc(snippet.get("publishedAt"))
     updated_dt = parse_iso8601_utc(snippet.get("updatedAt"))
-    effective_dt = updated_dt if updated_dt is not None else published_dt
+    effective_dt = published_dt if published_dt is not None else updated_dt
     if effective_dt is None:
       continue
     if published_dt is None:
@@ -892,13 +932,20 @@ def parse_comment_candidates(items: Sequence[Dict[str, Any]]) -> List[CommentCan
   return candidates
 
 
+def is_edited_comment(cand: CommentCandidate, grace_sec: float = EDIT_GRACE_SEC) -> bool:
+  """수정 댓글(updatedAt > publishedAt + grace_sec) 여부를 판정한다 (사후 변조·시간 역전 어뷰징 차단)."""
+  if cand.updated_time is None:
+    return False
+  return (cand.updated_time - cand.published_time).total_seconds() > float(grace_sec)
+
+
 def select_winner_comment(
   items: Sequence[Dict[str, Any]],
   boundary_utc: datetime,
   *,
   owner_channel_id: str = EXPECTED_CHANNEL_ID,
 ) -> Tuple[Optional[WinnerSelection], List[str]]:
-  """정각 직전(effective_time < boundary_utc) 1등 유효 댓글을 선정하고 부적격 시 차순위로 승계한다."""
+  """정각 직전(published_time < boundary_utc, 미수정) 1등 유효 댓글을 선정하고 부적격 시 차순위로 승계한다."""
   parsed = parse_comment_candidates(items)
   rejected_log: List[str] = []
   pre_boundary: List[CommentCandidate] = []
@@ -907,14 +954,24 @@ def select_winner_comment(
     if cand.author_channel_id == owner_channel_id:
       rejected_log.append(f"{cand.comment_id}:SKIP_OWNER")
       continue
-    if not (cand.effective_time < boundary_utc):
+    if not (cand.published_time < boundary_utc):
       rejected_log.append(f"{cand.comment_id}:AFTER_BOUNDARY")
+      continue
+    if (
+      cand.updated_time is not None
+      and not (cand.updated_time < boundary_utc)
+      and (cand.updated_time - cand.published_time).total_seconds() > 0.5
+    ):
+      rejected_log.append(f"{cand.comment_id}:EDITED_AFTER_BOUNDARY")
+      continue
+    if is_edited_comment(cand):
+      rejected_log.append(f"{cand.comment_id}:SKIP_EDITED")
       continue
     pre_boundary.append(cand)
 
-  # (effective_time DESC, api_index ASC): 안정 정렬로 동시간대 api_index 오름차순 보존
+  # (published_time DESC, api_index ASC): 안정 정렬로 동시간대 api_index 오름차순 보존
   pre_boundary.sort(key=lambda c: c.api_index)
-  pre_boundary.sort(key=lambda c: c.effective_time, reverse=True)
+  pre_boundary.sort(key=lambda c: c.published_time, reverse=True)
 
   for rank, cand in enumerate(pre_boundary, start=1):
     safe, reason = evaluate_comment_safety(cand.raw_text, cand.author_display_name)
@@ -1078,6 +1135,7 @@ def build_comment_thumbnail_image(
   ago: str = DEFAULT_META_AGO,
 ) -> Image.Image:
   """시간 표시 없는 순수 초대형 댓글 9:16 썸네일(1080×1920 RGB)을 생성한다."""
+  _require_pillow()
   clean_lines = [sanitize_for_pillow(ln, "Pretendard-Bold.otf") for ln in lines if ln.strip()]
   if not clean_lines:
     raise ValueError("렌더링할 댓글 줄이 비어 있습니다.")
@@ -1252,6 +1310,39 @@ def build_seed_thumbnails(out_dir: Path = DEFAULT_RUN_DIR) -> Tuple[Path, Path]:
 # ---------------------------------------------------------------------------
 
 
+def _coerce_boundary_dt(boundary_utc: Any) -> datetime:
+  if isinstance(boundary_utc, datetime):
+    return boundary_utc
+  parsed = parse_iso8601_utc(str(boundary_utc or ""))
+  if parsed is None:
+    raise ValueError(f"유효하지 않은 boundary_utc: {boundary_utc!r}")
+  return parsed
+
+
+def _stream_crossed_boundary_with_winner(
+  all_items: Sequence[Dict[str, Any]],
+  latest_page_items: Sequence[Dict[str, Any]],
+  boundary_utc: Any,
+  *,
+  owner_channel_id: str = EXPECTED_CHANNEL_ID,
+) -> bool:
+  """고정 댓글(page 0 index 0)에 속지 않고 역순 스트림이 boundary_utc 를 넘어 유효 우승 댓글을 확보했는지 판정한다."""
+  boundary_dt = _coerce_boundary_dt(boundary_utc)
+  page_cands = parse_comment_candidates(latest_page_items)
+  if not page_cands:
+    return False
+  # order="time" 에서 page 0 index 0 은 작성 시각과 무관한 고정 댓글일 수 있으므로,
+  # 마지막(가장 오래된) 항목이 boundary_utc 미만인지 먼저 확인한다 (단일 항목만 있는 경우 제외).
+  tail_cand = page_cands[-1]
+  if len(page_cands) == 1 and len(all_items) == 1:
+    # 1개뿐인 댓글이 고정 댓글일 수 있으므로 next_token 이 없으면 호출측에서 종료
+    return False
+  if not (tail_cand.published_time < boundary_dt):
+    return False
+  sel, _ = select_winner_comment(all_items, boundary_dt, owner_channel_id=owner_channel_id)
+  return sel is not None
+
+
 def _fetch_comment_items(
   youtube: Any,
   video_id: str,
@@ -1262,7 +1353,7 @@ def _fetch_comment_items(
   result: Dict[str, Any],
   now_epoch: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
-  """commentThreads.list (1 unit/page) 호출. 정각 이후 폭주 댓글만 가득할 때만 최대 3페이지까지 보충."""
+  """commentThreads.list (1 unit/page) 호출. 고정 댓글·정각 이후 폭주 댓글을 건너뛰어 최대 5페이지까지 보충."""
   all_items: List[Dict[str, Any]] = []
   page_token: Optional[str] = None
 
@@ -1288,12 +1379,12 @@ def _fetch_comment_items(
     page_items = resp.get("items") or []
     all_items.extend(page_items)
 
-    # 현재까지 정각 직전(< boundary_utc) 댓글이 1개 이상 포함됐거나 다음 페이지가 없으면 즉시 종료(보통 1 unit)
-    has_pre_boundary = any(
-      c.effective_time < boundary_utc for c in parse_comment_candidates(page_items)
-    )
     next_token = resp.get("nextPageToken")
-    if has_pre_boundary or not next_token or not page_items:
+    if not next_token or not page_items:
+      break
+    if _stream_crossed_boundary_with_winner(
+      all_items, page_items, boundary_utc, owner_channel_id=EXPECTED_CHANNEL_ID
+    ):
       break
     page_token = str(next_token)
 
@@ -1713,7 +1804,9 @@ def sync_throne_thumbnail(
     cached_time_items is not None
     and (
       not cached_has_more
-      or any(c.effective_time < boundary_utc for c in parse_comment_candidates(cached_time_items))
+      or _stream_crossed_boundary_with_winner(
+        cached_time_items, cached_time_items, boundary_utc, owner_channel_id=EXPECTED_CHANNEL_ID
+      )
     )
   )
   if can_reuse_cached and cached_time_items is not None:
@@ -1746,21 +1839,28 @@ def sync_throne_thumbnail(
     return result
 
   winner = selection.winner
+  winner_render_hash = compute_winner_render_hash(
+    winner.comment_id, selection.handle_prefix, selection.display_text
+  )
   result["winner_comment_id"] = winner.comment_id
   result["winner_handle_prefix"] = selection.handle_prefix
   result["winner_text"] = selection.display_text
+  result["winner_render_hash"] = winner_render_hash
   result["winner_effective_time"] = winner.effective_time.isoformat()
   result["rank_checked"] = selection.rank_checked
 
-  # 5) 무변화 스킵 (직전 당첨 댓글 + 표시 텍스트 + 핸들이 동일하면 쓰기 0 units)
+  # 5) 무변화 스킵 (직전 당첨 댓글 ID + 렌더링 해시가 동일하면 쓰기 0 units)
   same_as_prev = (
     prev_video_id == video_id
     and state.get("last_winner_comment_id") == winner.comment_id
-    and state.get("last_winner_text") == selection.display_text
-    and state.get("last_winner_handle_prefix") == selection.handle_prefix
+    and (
+      state.get("last_winner_render_hash") == winner_render_hash
+      or not state.get("last_winner_render_hash")
+    )
   )
   if same_as_prev:
     state["last_boundary_utc"] = boundary_utc.isoformat()
+    state["last_winner_render_hash"] = winner_render_hash
     save_quota_state(state_file, state)
     print(
       f"[{ts}] [No change] 정각({_format_kst(boundary_utc)}) 1등 댓글 동일 "
@@ -1799,9 +1899,7 @@ def sync_throne_thumbnail(
         last_boundary_utc=boundary_utc.isoformat(),
         last_write_epoch=cdn_ts,
         last_winner_comment_id=winner.comment_id,
-        last_winner_author=selection.handle_prefix,
-        last_winner_handle_prefix=selection.handle_prefix,
-        last_winner_text=selection.display_text,
+        last_winner_render_hash=winner_render_hash,
         last_winner_effective_time=winner.effective_time.isoformat(),
       )
       save_quota_state(state_file, state)
@@ -1854,9 +1952,7 @@ def sync_throne_thumbnail(
     last_boundary_utc=boundary_utc.isoformat(),
     last_write_epoch=now,
     last_winner_comment_id=winner.comment_id,
-    last_winner_author=selection.handle_prefix,
-    last_winner_handle_prefix=selection.handle_prefix,
-    last_winner_text=selection.display_text,
+    last_winner_render_hash=winner_render_hash,
     last_winner_effective_time=winner.effective_time.isoformat(),
     total_swaps=int(state.get("total_swaps") or 0) + 1,
   )
@@ -2030,6 +2126,83 @@ def _positive_int(raw: str) -> int:
   return value
 
 
+def align_near_quarter_boundary(
+  *,
+  now_fn: Callable[[], float] = time.time,
+  sleep_fn: Callable[[float], None] = time.sleep,
+) -> float:
+  """크론이 정각 직전(:14:40~59)에 일찍 발화한 경우 다음 정각 +3초까지 대기해 직전 슬롯 오판을 차단한다."""
+  now = float(now_fn())
+  now_dt = datetime.fromtimestamp(now, timezone.utc)
+  next_b = first_eligible_boundary_after(now_dt)
+  until_next = next_b.timestamp() - now
+  if 0.0 < until_next <= BOUNDARY_EARLY_ALIGN_WINDOW_SEC:
+    sleep_fn(until_next + BOUNDARY_ALIGN_TARGET_OFFSET_SEC)
+    return float(now_fn())
+  latest_b = latest_quarter_hour_boundary_utc(now)
+  since_latest = now - latest_b.timestamp()
+  if 0.0 <= since_latest < 2.5:
+    sleep_fn(2.5 - since_latest)
+    return float(now_fn())
+  return now
+
+
+def should_skip_ep08_precheck(
+  state: Dict[str, Any],
+  video_id: str,
+  boundary_utc: Any,
+  quota_limit: int,
+  *,
+  now_epoch: Optional[float] = None,
+  force: bool = False,
+  require_initial_comment: bool = False,
+) -> Tuple[bool, str]:
+  """Google SDK/API 호출 전(0 units) 중복·쿼터·예약 상태를 사전 점검한다."""
+  boundary_dt = _coerce_boundary_dt(boundary_utc)
+  now = time.time() if now_epoch is None else float(now_epoch)
+  if not quota_allows(state, COST_CHANNELS_LIST + COST_VIDEOS_LIST + COST_COMMENT_THREADS_LIST, quota_limit):
+    eff_limit = min(int(quota_limit), HARD_MAX_DAILY_QUOTA)
+    return True, f"당일 Ep08 쿼터 한도 도달 ({state['units_used']}/{eff_limit}) — API 0 units 스킵"
+
+  if force:
+    return False, "강제(--force) 실행 — 정각 평가를 진행합니다."
+
+  if state.get("last_video_id") != video_id:
+    return False, "다른 영상이거나 초기 실행 — 정각 평가를 진행합니다."
+
+  if state.get("last_privacy_status") == "private":
+    sched_dt = parse_iso8601_utc(state.get("scheduled_publish_at"))
+    if sched_dt is not None and now < sched_dt.timestamp() - 30.0:
+      return True, f"예약 비공개 대기 중 ({_format_kst(sched_dt)}) — API 0 units 스킵"
+    return False, "예약 공개 시각 도래 구간 — 공개 전환 확인을 진행합니다."
+
+  need_init = require_initial_comment and not bool(state.get("initial_comment_done"))
+  if need_init:
+    return False, "초기 고정댓글 미확인 상태 — 점검을 진행합니다."
+
+  pub_dt = parse_iso8601_utc(state.get("published_at"))
+  if pub_dt is not None and state.get("last_privacy_status") == "public" and boundary_dt <= pub_dt:
+    next_b = first_eligible_boundary_after(pub_dt)
+    return True, f"공개 후 첫 정각({_format_kst(next_b)}) 전 — API 0 units 스킵"
+
+  last_b_dt = parse_iso8601_utc(state.get("last_boundary_utc"))
+  if last_b_dt is not None and last_b_dt == boundary_dt:
+    return True, f"현재 정각({_format_kst(boundary_dt)}) 이미 평가 완료 — API 0 units 중복 스킵"
+
+  return False, f"정각({_format_kst(boundary_dt)}) 스냅샷 미평가 — 점검을 진행합니다."
+
+
+def _write_github_output(key: str, value: str) -> None:
+  gh_out = os.environ.get("GITHUB_OUTPUT", "").strip()
+  if not gh_out:
+    return
+  try:
+    with open(gh_out, "a", encoding="utf-8") as handle:
+      handle.write(f"{key}={value}\n")
+  except OSError:
+    pass
+
+
 def build_parser() -> argparse.ArgumentParser:
   parser = argparse.ArgumentParser(
     description="더라이어(@theliarkr) 8화 — 15분 정각 스냅샷 9:16 썸네일 자동 교체 데몬",
@@ -2062,6 +2235,9 @@ def build_parser() -> argparse.ArgumentParser:
   parser.add_argument("--comment-file", type=Path, default=None, help="공개 직후 1회 자동 게시할 초기 댓글 텍스트 파일 (중복 방지)")
   parser.add_argument("--wait-publish-grace", type=float, default=0.0, help="예약 공개 시각 직후 public 전환 대기 최대 초(클라우드 cron 지연 보완)")
   parser.add_argument("--cdn-dedup", action="store_true", help="sardefault.jpg ETag/Last-Modified 로 중복 50 units 쓰기 방지")
+  parser.add_argument("--align-quarter", action="store_true", help="정각 직전(<=20s) 조기 발화 시 정각+3초까지 정렬 대기")
+  parser.add_argument("--precheck-only", action="store_true", help="Google SDK/API 호출 없이 중복 정각·쿼터 사전 점검만 수행 (GITHUB_OUTPUT 지원)")
+  parser.add_argument("--force", action="store_true", help="동일 정각(last_boundary_utc) 중복 스킵을 무시하고 강제 평가")
   parser.add_argument("--skip-if-no-video-id", action="store_true", help="VIDEO_ID 미설정 시 0으로 안전 종료")
   return parser
 
@@ -2071,6 +2247,7 @@ def main(argv: Optional[List[str]] = None) -> int:
   args = parser.parse_args(argv)
 
   if args.build_seeds:
+    _require_pillow()
     out_dir = args.out if args.out is not None else DEFAULT_RUN_DIR
     if not out_dir.is_absolute():
       out_dir = Path.cwd() / out_dir
@@ -2081,6 +2258,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     return 0
 
   if args.preview_comment is not None:
+    _require_pillow()
     raw_handle, raw_text = args.preview_comment
     raw_text_norm = raw_text.replace("\\n", "\n")
     if not args.no_mask:
@@ -2109,6 +2287,7 @@ def main(argv: Optional[List[str]] = None) -> int:
   if not raw_vid:
     if args.skip_if_no_video_id:
       print("[skip] EP08_VIDEO_ID 가 비어 있습니다. API 호출 없이 종료합니다.")
+      _write_github_output("should_run", "false")
       return 0
     parser.error("--video-id 또는 EP08_VIDEO_ID 가 필요합니다.")
   try:
@@ -2136,6 +2315,36 @@ def main(argv: Optional[List[str]] = None) -> int:
     if scheduled_dt is None:
       print("[실패] --scheduled-at ISO8601 형식이 올바르지 않습니다.")
       return 1
+
+  comment_path_raw = args.comment_file
+  if comment_path_raw is None:
+    env_cpath = os.environ.get("EP08_COMMENT_FILE", "").strip()
+    if env_cpath:
+      comment_path_raw = Path(env_cpath)
+  if comment_path_raw is not None and not comment_path_raw.is_absolute():
+    comment_path_raw = STUDIO_ROOT / comment_path_raw
+  initial_comment_text = _load_comment_text(comment_path_raw)
+
+  if args.align_quarter and boundary_dt is None and not args.daemon:
+    align_near_quarter_boundary()
+
+  if args.precheck_only:
+    state_file = resolve_quota_state_path(args.state_path)
+    now = time.time()
+    pre_state = load_quota_state(state_file, now)
+    eff_boundary = boundary_dt.astimezone(timezone.utc) if boundary_dt is not None else latest_quarter_hour_boundary_utc(now)
+    skip, reason = should_skip_ep08_precheck(
+      pre_state,
+      video_id,
+      eff_boundary,
+      quota_limit,
+      now_epoch=now,
+      force=bool(args.force),
+      require_initial_comment=bool(initial_comment_text),
+    )
+    print(f"[precheck] {reason}")
+    _write_github_output("should_run", "false" if skip else "true")
+    return 0
 
   apply = bool(args.apply)
   daemon = bool(args.daemon)
@@ -2171,19 +2380,21 @@ def main(argv: Optional[List[str]] = None) -> int:
       print("[lock] 다른 ep08 실행이 진행 중입니다. 이번 실행은 건너뜁니다.")
       return 0
     state_file = resolve_quota_state_path(args.state_path)
-    pre_state = load_quota_state(state_file)
-    if not quota_allows(pre_state, COST_CHANNELS_LIST + COST_VIDEOS_LIST, quota_limit):
-      eff_limit = min(int(quota_limit), HARD_MAX_DAILY_QUOTA)
-      print(f"[쿼터 가드] 오늘 사용량 {pre_state['units_used']}/{eff_limit} units — API 호출 없이 종료합니다.")
+    now = time.time()
+    pre_state = load_quota_state(state_file, now)
+    eff_boundary = boundary_dt.astimezone(timezone.utc) if boundary_dt is not None else latest_quarter_hour_boundary_utc(now)
+    skip, reason = should_skip_ep08_precheck(
+      pre_state,
+      video_id,
+      eff_boundary,
+      quota_limit,
+      now_epoch=now,
+      force=(bool(args.force) or (not apply)),
+      require_initial_comment=bool(initial_comment_text),
+    )
+    if skip:
+      print(f"[precheck] {reason}")
       return 0
-    comment_path_raw = args.comment_file
-    if comment_path_raw is None:
-      env_cpath = os.environ.get("EP08_COMMENT_FILE", "").strip()
-      if env_cpath:
-        comment_path_raw = Path(env_cpath)
-    if comment_path_raw is not None and not comment_path_raw.is_absolute():
-      comment_path_raw = STUDIO_ROOT / comment_path_raw
-    initial_comment_text = _load_comment_text(comment_path_raw)
     try:
       with youtube_service_context() as youtube:
         result = sync_throne_thumbnail(

@@ -1,0 +1,9 @@
+name = "theliar-cloud-cron"
+main = "worker.js"
+compatibility_date = "2026-12-11"
+
+[triggers]
+crons = [
+  "0,15,30,45 * * * *",
+  "*/5 * * * *"
+]
