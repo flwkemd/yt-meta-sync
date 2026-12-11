@@ -3,14 +3,14 @@
 #                     EP03_VIRAL_PACE_THRESHOLD (기본 2000), EP03_MAX_PACE_COOLDOWN_SEC (기본 1800)
 # - 저장소 Secrets  : YT_TOKEN_JSON (필수), YT_CLIENT_SECRET_JSON (선택)
 # - 쿼터 상태 파일(.ep03-state/quota_state.json)은 actions/cache 로 실행 간 유지하며,
-#   무변화 시 15분 → 30분 → 1시간 → 2시간 → 3시간 → 최대 6시간(21,600초)까지 계단식으로 확장한다.
+#   시계 정각과 무관하게 경과 간격 무변화 시 10분 → 30분 → 1시간 → 2시간 → 3시간 → 최대 6시간(21,600초)까지 계단식으로 확장한다.
 # - schedule 실행 시에는 pip install 전에 stdlib precheck 를 먼저 수행해 대기 중인 슬롯은 API 0 units 로 즉시 종료한다.
 name: Ep 03 Live Like Title & Thumbnail Sync
 
 on:
   schedule:
-    # 정시·15분 정각(:00/:15/:30/:45) 혼잡 큐 회피를 위해 +3분 오프셋 스케줄 사용
-    - cron: '3,18,33,48 * * * *'
+    # 정각(00/15/30/45)과 분리된 10분 간격 체크 (last_check_epoch + next_poll_sec 미도달 시 API 0 units 스킵)
+    - cron: '*/10 * * * *'
   workflow_dispatch:
     inputs:
       mode:

@@ -110,11 +110,11 @@ DAEMON_FIRST_STEP_IDLE_THRESHOLD = 2  # 3분(180s) 구간 연속 2회 무변화 
 DAEMON_STEP_IDLE_THRESHOLD = 1        # 5분(300s)+ 구간 1회 무변화 후 다음 단계 확장
 MAX_DAEMON_PHASE_POLL_SEC = DAEMON_STEPPED_POLL_SECS[-1]  # (--daemon 전용) 최대 계단식 주기 상한: 1,800초 (30분)
 DEFAULT_DAEMON_FALLBACK_POLL_SEC = DAEMON_STEPPED_POLL_SECS[0]  # (--daemon 전용) 초기/시작 주기: 180초 (3분)
-CLOUD_STEPPED_POLL_SECS: Tuple[int, ...] = (900, 1800, 3600, 7200, 10800, 21600)  # 15분→30분→1시간→2시간→3시간→6시간
-CLOUD_FIRST_STEP_IDLE_THRESHOLD = 2   # 15분(900s) 구간 연속 2회 무변화 후 30분 확장
+CLOUD_STEPPED_POLL_SECS: Tuple[int, ...] = (600, 1800, 3600, 7200, 10800, 21600)  # 10분→30분→1시간→2시간→3시간→6시간
+CLOUD_FIRST_STEP_IDLE_THRESHOLD = 2   # 10분(600s) 구간 연속 2회 무변화 후 30분 확장
 CLOUD_STEP_IDLE_THRESHOLD = 1         # 30분(1800s)+ 구간 1회 무변화 후 다음 단계 확장 (최대 6시간=21,600s)
 MAX_CLOUD_STEPPED_POLL_SEC = CLOUD_STEPPED_POLL_SECS[-1]  # (--stepped 클라우드 전용) 최대 21,600초 (6시간)
-CLOUD_CRON_GRACE_SEC = 120.0          # GitHub Actions cron 지터 유예 (정시보다 약간 일찍 실행돼도 슬롯 누락 방지)
+CLOUD_CRON_GRACE_SEC = 60.0           # 10분(600s) 최소 간격 기준 지터 유예 (상대 경과 간격 누락 방지)
 DEFAULT_THUMB_CONSERVE_THRESHOLD = HARD_MAX_DAILY_QUOTA  # 레거시 호환용 (1:1 동기화 원칙으로 썸네일 단독 스킵 폐지)
 THUMB_CONSERVE_MIN_DELTA = 5
 THUMB_CONSERVE_RATIO_DIVISOR = 25
@@ -868,12 +868,12 @@ def compute_cloud_stepped_poll(
 ) -> Tuple[int, int, int]:
   """클라우드 cron(--stepped) 전용 최대 6시간 계단식 적응형 주기를 계산한다.
 
-  단계: 15분(900s) → 30분(1800s) → 1시간(3600s) → 2시간(7200s) → 3시간(10800s) → 6시간(21600s)
+  단계: 10분(600s) → 30분(1800s) → 1시간(3600s) → 2시간(7200s) → 3시간(10800s) → 6시간(21600s)
   반환: (new_step_idx, new_idle_streak, next_poll_sec)
   - 첫 점검(has_prev=False) : (cur_step, 0, CLOUD_STEPPED_POLL_SECS[cur_step])
   - 급변(|delta| >= 2)     : max(0, cur_step - 1), streak=0 — 바로 직전 1단계로만 단축 (예: 6h → 3h)
   - 소폭(|delta| == 1)     : cur_step 유지, streak=0 — 현재 주기 단계 그대로 유지 (예: 6h → 6h)
-  - 무변화(delta == 0)     : 15분 구간 연속 2회, 30분+ 구간 1회 무변화 시 다음 단계 확장 (최대 6시간)
+  - 무변화(delta == 0)     : 10분 구간 연속 2회, 30분+ 구간 1회 무변화 시 다음 단계 확장 (최대 6시간)
   """
   del thumb_synced
   max_idx = len(CLOUD_STEPPED_POLL_SECS) - 1
@@ -1627,7 +1627,7 @@ def sync_video_like_state(
   # 4) 제목·썸네일 모두 이미 동기화됨 → 즉시 종료
   if not title_needs_update and not thumb_needs_update:
     step_note = (
-      f" | 다음 점검 {int(state.get('next_poll_sec') or 900) // 60}분(step {int(state.get('cloud_poll_step') or 0)})"
+      f" | 다음 점검 {int(state.get('next_poll_sec') or CLOUD_STEPPED_POLL_SECS[0]) // 60}분(step {int(state.get('cloud_poll_step') or 0)})"
       if cloud_stepped_poll else ""
     )
     print(f"[{ts}] [No change] likeCount={like_count:,} (표시={display_count:,}) | 제목·썸네일 동일(last_thumb_likes={last_thumb_val}) | "
@@ -1799,7 +1799,7 @@ def sync_video_like_state(
     save_quota_state(state_file, state)
 
   step_note = (
-    f" | 다음 점검 {int(state.get('next_poll_sec') or 900) // 60}분(step {int(state.get('cloud_poll_step') or 0)})"
+    f" | 다음 점검 {int(state.get('next_poll_sec') or CLOUD_STEPPED_POLL_SECS[0]) // 60}분(step {int(state.get('cloud_poll_step') or 0)})"
     if cloud_stepped_poll else ""
   )
   print(f"[{ts}] [apply] 이번 실행 {result['units_used_this_run']} units, 쓰기 {result['writes']}회 "
