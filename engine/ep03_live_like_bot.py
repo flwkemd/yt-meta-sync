@@ -1626,8 +1626,12 @@ def sync_video_like_state(
 
   # 4) 제목·썸네일 모두 이미 동기화됨 → 즉시 종료
   if not title_needs_update and not thumb_needs_update:
+    step_note = (
+      f" | 다음 점검 {int(state.get('next_poll_sec') or 900) // 60}분(step {int(state.get('cloud_poll_step') or 0)})"
+      if cloud_stepped_poll else ""
+    )
     print(f"[{ts}] [No change] likeCount={like_count:,} (표시={display_count:,}) | 제목·썸네일 동일(last_thumb_likes={last_thumb_val}) | "
-          f"1 unit 사용, 쓰기 0회 (오늘 {state['units_used']}/{limit})")
+          f"1 unit 사용, 쓰기 0회 (오늘 {state['units_used']}/{limit}{step_note})")
     state["last_title"] = current_title
     save_quota_state(state_file, state)
     result["status"] = "no_change"
@@ -1794,8 +1798,12 @@ def sync_video_like_state(
     result["next_poll_sec"] = poll_keep
     save_quota_state(state_file, state)
 
+  step_note = (
+    f" | 다음 점검 {int(state.get('next_poll_sec') or 900) // 60}분(step {int(state.get('cloud_poll_step') or 0)})"
+    if cloud_stepped_poll else ""
+  )
   print(f"[{ts}] [apply] 이번 실행 {result['units_used_this_run']} units, 쓰기 {result['writes']}회 "
-        f"(오늘 {state['units_used']}/{limit})")
+        f"(오늘 {state['units_used']}/{limit}{step_note})")
   result["status"] = "applied"
   return result
 

@@ -9,7 +9,8 @@ name: Ep 03 Live Like Title & Thumbnail Sync
 
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    # 정시·15분 정각(:00/:15/:30/:45) 혼잡 큐 회피를 위해 +3분 오프셋 스케줄 사용
+    - cron: '3,18,33,48 * * * *'
   workflow_dispatch:
     inputs:
       mode:
