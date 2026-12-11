@@ -870,22 +870,23 @@ def compute_cloud_stepped_poll(
 
   단계: 15분(900s) → 30분(1800s) → 1시간(3600s) → 2시간(7200s) → 3시간(10800s) → 6시간(21600s)
   반환: (new_step_idx, new_idle_streak, next_poll_sec)
-  - 첫 점검(has_prev=False) 또는 미동기화: (0, 0, 900) — 15분
-  - 급변(|delta| >= 2)                  : (0, 0, 900) — 즉시 최단 단계(15분)로 복귀
-  - 소폭(|delta| == 1)                  : max(0, step_idx - 1), streak=0 — 한 단계 앞당김
-  - 무변화(delta == 0)                  : 15분 구간 연속 2회, 30분+ 구간 1회 무변화 시 다음 단계 확장 (최대 6시간)
+  - 첫 점검(has_prev=False) : (cur_step, 0, CLOUD_STEPPED_POLL_SECS[cur_step])
+  - 급변(|delta| >= 2)     : max(0, cur_step - 1), streak=0 — 바로 직전 1단계로만 단축 (예: 6h → 3h)
+  - 소폭(|delta| == 1)     : cur_step 유지, streak=0 — 현재 주기 단계 그대로 유지 (예: 6h → 6h)
+  - 무변화(delta == 0)     : 15분 구간 연속 2회, 30분+ 구간 1회 무변화 시 다음 단계 확장 (최대 6시간)
   """
+  del thumb_synced
   max_idx = len(CLOUD_STEPPED_POLL_SECS) - 1
   cur_step = max(0, min(max_idx, int(step_idx)))
   cur_streak = max(0, int(idle_streak))
-  if not has_prev or not thumb_synced:
-    return 0, 0, CLOUD_STEPPED_POLL_SECS[0]
+  if not has_prev:
+    return cur_step, 0, CLOUD_STEPPED_POLL_SECS[cur_step]
   abs_delta = abs(int(like_delta))
   if abs_delta >= SURGE_MIN_DELTA:
-    return 0, 0, CLOUD_STEPPED_POLL_SECS[0]
-  if abs_delta == 1:
     new_step = max(0, cur_step - 1)
     return new_step, 0, CLOUD_STEPPED_POLL_SECS[new_step]
+  if abs_delta == 1:
+    return cur_step, 0, CLOUD_STEPPED_POLL_SECS[cur_step]
   new_streak = cur_streak + 1
   threshold = CLOUD_FIRST_STEP_IDLE_THRESHOLD if cur_step == 0 else CLOUD_STEP_IDLE_THRESHOLD
   if new_streak >= threshold and cur_step < max_idx:
@@ -1578,8 +1579,8 @@ def sync_video_like_state(
     elif prev_value is not None and new_cstep < cloud_prev_step:
       prev_sec = CLOUD_STEPPED_POLL_SECS[cloud_prev_step]
       print(
-        f"[{ts}] [클라우드 계단식 주기] 좋아요 변화 {like_delta:+d} → "
-        f"주기 단축: {prev_sec // 60}분({prev_sec:,}초) → {next_poll_sec // 60}분({next_poll_sec:,}초)"
+        f"[{ts}] [클라우드 계단식 주기] 좋아요 급변 {like_delta:+d} (|Δ| >= {SURGE_MIN_DELTA}) → "
+        f"1단계 단축: {prev_sec // 60}분({prev_sec:,}초) → {next_poll_sec // 60}분({next_poll_sec:,}초)"
       )
   else:
     if prev_value is not None and abs(like_delta) >= SURGE_MIN_DELTA:
@@ -1782,13 +1783,15 @@ def sync_video_like_state(
     result["next_poll_sec"] = poll_keep
     save_quota_state(state_file, state)
   elif cloud_stepped_poll and result["writes"] > 0 and like_delta == 0:
-    # 클라우드 Self-Healing 또는 초기 동기화 쓰기 직후에는 15분(Step 0) 주기로 재확인
-    state["cloud_poll_step"] = 0
+    # Self-Healing 쓰기 시에도 Step 0(15분) 강제 초기화 없이 현재 단계 내 무변화 카운터만 0으로 리셋
+    step_keep = max(0, min(len(CLOUD_STEPPED_POLL_SECS) - 1, cloud_prev_step))
+    poll_keep = CLOUD_STEPPED_POLL_SECS[step_keep]
+    state["cloud_poll_step"] = step_keep
     state["idle_streak"] = 0
-    state["next_poll_sec"] = CLOUD_STEPPED_POLL_SECS[0]
-    result["cloud_poll_step"] = 0
+    state["next_poll_sec"] = poll_keep
+    result["cloud_poll_step"] = step_keep
     result["idle_streak"] = 0
-    result["next_poll_sec"] = CLOUD_STEPPED_POLL_SECS[0]
+    result["next_poll_sec"] = poll_keep
     save_quota_state(state_file, state)
 
   print(f"[{ts}] [apply] 이번 실행 {result['units_used_this_run']} units, 쓰기 {result['writes']}회 "
