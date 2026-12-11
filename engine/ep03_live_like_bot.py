@@ -84,6 +84,7 @@ DEFAULT_TITLE_TEMPLATE = "이 영상의 좋아요는 {like_count:,}개입니다.
 MAX_TITLE_LENGTH = 100
 MIN_DISPLAY_LIKES = 1               # 콜드스타트 하한선: likeCount=0 이어도 1개 / ♥ 1 유지
 
+COST_CHANNELS_LIST = 1
 COST_VIDEOS_LIST = 1
 COST_VIDEOS_UPDATE = 50
 COST_THUMBNAILS_SET = 50
@@ -97,13 +98,25 @@ TURBO_POLL_SEC = 20                 # 급상승(delta >= 2): 20초 초고속 터
 BASE_POLL_SEC = 30                  # 일반 상승(delta == 1) / 초기 대기 기본 주기: 30초
 IDLE_GRACE_STREAK = 4               # 무변화(delta == 0) 첫 4회(~2분)는 30초 그대로 유지
 IDLE_BACKOFF_STEP_SEC = 10          # 5회차부터 무변화 시 +10초씩 미세 증가
-MAX_IDLE_POLL_SEC = 240             # 무변화 백오프 상한: 240초 (4분)
+MAX_IDLE_POLL_SEC = 240             # (--adaptive 전용) 무변화 백오프 상한: 240초 (4분)
+DAEMON_STEPPED_POLL_SECS: Tuple[int, ...] = (180, 300, 600, 900, 1200, 1800)  # 3분→5분→10분→15분→20분→30분
+DAEMON_FIRST_STEP_IDLE_THRESHOLD = 2  # 3분(180s) 구간 연속 2회 무변화 후 5분 확장
+DAEMON_STEP_IDLE_THRESHOLD = 1        # 5분(300s)+ 구간 1회 무변화 후 다음 단계 확장
+MAX_DAEMON_PHASE_POLL_SEC = DAEMON_STEPPED_POLL_SECS[-1]  # (--daemon 전용) 최대 계단식 주기 상한: 1,800초 (30분)
+DEFAULT_DAEMON_FALLBACK_POLL_SEC = DAEMON_STEPPED_POLL_SECS[0]  # (--daemon 전용) 초기/시작 주기: 180초 (3분)
+CLOUD_STEPPED_POLL_SECS: Tuple[int, ...] = (900, 1800, 3600, 7200, 10800, 21600)  # 15분→30분→1시간→2시간→3시간→6시간
+CLOUD_FIRST_STEP_IDLE_THRESHOLD = 2   # 15분(900s) 구간 연속 2회 무변화 후 30분 확장
+CLOUD_STEP_IDLE_THRESHOLD = 1         # 30분(1800s)+ 구간 1회 무변화 후 다음 단계 확장 (최대 6시간=21,600s)
+MAX_CLOUD_STEPPED_POLL_SEC = CLOUD_STEPPED_POLL_SECS[-1]  # (--stepped 클라우드 전용) 최대 21,600초 (6시간)
+CLOUD_CRON_GRACE_SEC = 120.0          # GitHub Actions cron 지터 유예 (정시보다 약간 일찍 실행돼도 슬롯 누락 방지)
 DEFAULT_THUMB_CONSERVE_THRESHOLD = HARD_MAX_DAILY_QUOTA  # 레거시 호환용 (1:1 동기화 원칙으로 썸네일 단독 스킵 폐지)
 THUMB_CONSERVE_MIN_DELTA = 5
 THUMB_CONSERVE_RATIO_DIVISOR = 25
 DEFAULT_VIRAL_PACE_THRESHOLD = 9200
-DEFAULT_DAEMON_POLL_SEC = BASE_POLL_SEC
+DEFAULT_DAEMON_VIRAL_PACE_THRESHOLD = 2500  # 데몬 상시 가동 시 2,500 units 초과부터 24시간 균등 배분 보호
+DEFAULT_DAEMON_POLL_SEC = DEFAULT_DAEMON_FALLBACK_POLL_SEC
 MAX_PACE_COOLDOWN_SEC = 240
+DEFAULT_DAEMON_MAX_PACE_COOLDOWN_SEC = 1200  # 데몬 상시 가동 시 최대 20분(1,200s) 쿨다운으로 조기 고갈 차단
 QUOTA_EXCEEDED_REASONS = frozenset({"quotaExceeded", "dailyLimitExceeded"})
 
 # 적응형 다단계 스케줄러
@@ -132,6 +145,8 @@ VIDEO_TRACKING_DEFAULTS: Dict[str, Any] = {
   "last_check_epoch": None,
   "last_like_delta": 0,
   "idle_streak": 0,
+  "daemon_poll_step": 0,
+  "cloud_poll_step": 0,
   "next_poll_sec": BASE_POLL_SEC,
   "surge_until_epoch": 0.0,
   "last_write_epoch": None,
@@ -790,6 +805,139 @@ def compute_velocity_poll_sec(
   return new_streak, next_sec
 
 
+def compute_daemon_stepped_poll(
+  like_delta: int,
+  step_idx: int = 0,
+  idle_streak: int = 0,
+  *,
+  has_prev: bool = True,
+) -> Tuple[int, int, int]:
+  """--daemon 전용 계단식 적응형 주기(Stepped Backoff & Step-Down)를 계산한다.
+
+  단계: 3분(180s) → 5분(300s) → 10분(600s) → 15분(900s) → 20분(1200s) → 30분(1800s)
+  반환: (new_step_idx, new_idle_streak, next_poll_sec)
+  - 첫 점검(has_prev=False) : (0, 0, 180) — 3분으로 시작
+  - 급변(|delta| >= 2)     : max(0, step_idx - 1), streak=0 — 한 단계 아래(더 짧은 간격)로 복귀
+  - 소폭(|delta| == 1)     : step_idx 유지, streak=0 — 현재 단계 유지하며 카운터 리셋
+  - 무변화(delta == 0)     : 3분 구간은 연속 2회, 5분+ 구간은 1회 무변화 시 다음 단계로 확장 (streak=0 리셋)
+  """
+  max_idx = len(DAEMON_STEPPED_POLL_SECS) - 1
+  cur_step = max(0, min(max_idx, int(step_idx)))
+  cur_streak = max(0, int(idle_streak))
+  if not has_prev:
+    return 0, 0, DAEMON_STEPPED_POLL_SECS[0]
+  abs_delta = abs(int(like_delta))
+  if abs_delta >= SURGE_MIN_DELTA:
+    new_step = max(0, cur_step - 1)
+    return new_step, 0, DAEMON_STEPPED_POLL_SECS[new_step]
+  if abs_delta == 1:
+    return cur_step, 0, DAEMON_STEPPED_POLL_SECS[cur_step]
+  new_streak = cur_streak + 1
+  threshold = DAEMON_FIRST_STEP_IDLE_THRESHOLD if cur_step == 0 else DAEMON_STEP_IDLE_THRESHOLD
+  if new_streak >= threshold and cur_step < max_idx:
+    new_step = cur_step + 1
+    return new_step, 0, DAEMON_STEPPED_POLL_SECS[new_step]
+  return cur_step, new_streak, DAEMON_STEPPED_POLL_SECS[cur_step]
+
+
+def compute_cloud_stepped_poll(
+  like_delta: int,
+  step_idx: int = 0,
+  idle_streak: int = 0,
+  *,
+  has_prev: bool = True,
+  thumb_synced: bool = True,
+) -> Tuple[int, int, int]:
+  """클라우드 cron(--stepped) 전용 최대 6시간 계단식 적응형 주기를 계산한다.
+
+  단계: 15분(900s) → 30분(1800s) → 1시간(3600s) → 2시간(7200s) → 3시간(10800s) → 6시간(21600s)
+  반환: (new_step_idx, new_idle_streak, next_poll_sec)
+  - 첫 점검(has_prev=False) 또는 미동기화: (0, 0, 900) — 15분
+  - 급변(|delta| >= 2)                  : (0, 0, 900) — 즉시 최단 단계(15분)로 복귀
+  - 소폭(|delta| == 1)                  : max(0, step_idx - 1), streak=0 — 한 단계 앞당김
+  - 무변화(delta == 0)                  : 15분 구간 연속 2회, 30분+ 구간 1회 무변화 시 다음 단계 확장 (최대 6시간)
+  """
+  max_idx = len(CLOUD_STEPPED_POLL_SECS) - 1
+  cur_step = max(0, min(max_idx, int(step_idx)))
+  cur_streak = max(0, int(idle_streak))
+  if not has_prev or not thumb_synced:
+    return 0, 0, CLOUD_STEPPED_POLL_SECS[0]
+  abs_delta = abs(int(like_delta))
+  if abs_delta >= SURGE_MIN_DELTA:
+    return 0, 0, CLOUD_STEPPED_POLL_SECS[0]
+  if abs_delta == 1:
+    new_step = max(0, cur_step - 1)
+    return new_step, 0, CLOUD_STEPPED_POLL_SECS[new_step]
+  new_streak = cur_streak + 1
+  threshold = CLOUD_FIRST_STEP_IDLE_THRESHOLD if cur_step == 0 else CLOUD_STEP_IDLE_THRESHOLD
+  if new_streak >= threshold and cur_step < max_idx:
+    new_step = cur_step + 1
+    return new_step, 0, CLOUD_STEPPED_POLL_SECS[new_step]
+  return cur_step, new_streak, CLOUD_STEPPED_POLL_SECS[cur_step]
+
+
+def should_skip_stepped_run(
+  state: Dict[str, Any],
+  video_id: str,
+  now_epoch: float,
+  *,
+  quota_limit: int = DEFAULT_DAILY_QUOTA_LIMIT,
+  grace_sec: float = CLOUD_CRON_GRACE_SEC,
+) -> Tuple[bool, str]:
+  """클라우드 cron 단발성 실행 전 API 호출(0 units) 없이 건너뛸지 판단한다."""
+  last_video_id = state.get("last_video_id")
+  if last_video_id is not None and last_video_id != video_id:
+    return False, "다른 영상의 상태 기록 — 새 영상으로 판단해 점검을 진행합니다."
+  scheduled_dt = parse_iso8601_utc(state.get("scheduled_publish_at"))
+  if scheduled_dt is not None and float(now_epoch) < scheduled_dt.timestamp() - SCHEDULED_PREWAKE_SEC:
+    if _get_last_thumb_likes(state) is not None:
+      mins_left = max(0.0, (scheduled_dt.timestamp() - float(now_epoch)) / 60.0)
+      return True, (
+        f"예약 공개 대기 중 ({state.get('scheduled_publish_at')}, 약 {mins_left:.0f}분 남음) — "
+        "초기 썸네일 동기화 완료 상태이므로 API 0 units 로 건너뜁니다."
+      )
+    return False, "예약 공개 대기 중이지만 초기 썸네일 미반영 상태여서 1회 점검을 진행합니다."
+
+  if not quota_allows(state, COST_CHANNELS_LIST + COST_VIDEOS_LIST, quota_limit):
+    eff_limit = min(int(quota_limit), HARD_MAX_DAILY_QUOTA)
+    return True, (
+      f"당일 Ep03 쿼터 한도 도달 ({state['units_used']}/{eff_limit} units) — "
+      "PT 자정 초기화까지 API 0 units 로 건너뜁니다."
+    )
+
+  last_like = state.get("last_like_count")
+  last_thumb = _get_last_thumb_likes(state)
+  if last_like is not None:
+    try:
+      expected_display = effective_display_like_count(int(last_like))
+      if last_thumb != expected_display:
+        return False, (
+          f"썸네일 미동기화 상태(like={expected_display}, last_thumb_likes={last_thumb}) — 즉시 재점검합니다."
+        )
+    except (TypeError, ValueError):
+      pass
+
+  last_check = _optional_float(state.get("last_check_epoch"))
+  if last_check is None:
+    return False, "직전 점검 기록(last_check_epoch)이 없어 점검을 진행합니다."
+
+  try:
+    target_poll = int(state.get("next_poll_sec") or CLOUD_STEPPED_POLL_SECS[0])
+  except (TypeError, ValueError):
+    target_poll = CLOUD_STEPPED_POLL_SECS[0]
+  target_poll = max(CLOUD_STEPPED_POLL_SECS[0], min(MAX_CLOUD_STEPPED_POLL_SEC, target_poll))
+  eff_grace = min(max(0.0, float(grace_sec)), target_poll * 0.15)
+  required_wait = max(0.0, float(target_poll) - eff_grace)
+  elapsed = float(now_epoch) - last_check
+  if 0.0 <= elapsed < required_wait:
+    remaining = target_poll - elapsed
+    return True, (
+      f"클라우드 적응형 대기 중 (경과 {elapsed:.0f}초 < 목표 {target_poll:,}초 [유예 {eff_grace:.0f}초], "
+      f"약 {remaining / 60.0:.1f}분 남음) — API 0 units 로 건너뜁니다."
+    )
+  return False, f"점검 시각 도래 (경과 {elapsed:.0f}초 / 목표 {target_poll:,}초) — 점검을 진행합니다."
+
+
 def compute_viral_write_pacing(
   units_used: int,
   quota_limit: int,
@@ -800,12 +948,13 @@ def compute_viral_write_pacing(
   display_count: Optional[int] = None,
   like_delta: int = 0,
   adaptive_cooldown: bool = False,
+  max_cooldown_sec: Optional[int] = None,
 ) -> Dict[str, Any]:
-  """최후 쿼터 안전망 (당일 누적 사용량 >= viral_threshold, 기본 9,200 units 이상일 때만 작동).
+  """최후 쿼터 안전망 (당일 누적 사용량 >= viral_threshold 이상일 때 작동).
 
-  0 ~ 9,200 units 구간에서는 누적 좋아요 개수나 상승 속도와 무관하게 쓰기 지연을 걸지 않아
+  threshold 미만 구간에서는 누적 좋아요 개수나 상승 속도와 무관하게 쓰기 지연을 걸지 않아
   Velocity-Boost(20s / 30s) 가 100% 자유롭게 즉시 반영된다.
-  9,200 units 이상 도달 시에만 PT 자정 초기화까지 남은 쿼터로 1:1 원자적 쓰기 간격을 보호한다(최대 240초).
+  threshold 이상 도달 시 PT 자정 초기화까지 남은 쿼터로 1:1 원자적 쓰기 간격을 보호한다.
   """
   del display_count, like_delta, adaptive_cooldown  # 개수 비례 감속 폐지 (속도 기반 풀가동)
   limit = min(int(quota_limit), HARD_MAX_DAILY_QUOTA)
@@ -814,6 +963,7 @@ def compute_viral_write_pacing(
   reserved_reads = max(0, int(math.ceil(seconds_left / float(MAX_IDLE_POLL_SEC))))
   headroom = limit - used - reserved_reads
   quota_tier_active = used >= int(viral_threshold)
+  cooldown_cap = MAX_PACE_COOLDOWN_SEC if max_cooldown_sec is None else max(0, int(max_cooldown_sec))
   result: Dict[str, Any] = {
     "active": quota_tier_active,
     "quota_tier_active": quota_tier_active,
@@ -832,7 +982,7 @@ def compute_viral_write_pacing(
   atomic_write_cost = COST_THUMBNAILS_SET + COST_VIDEOS_UPDATE
   remaining_writes = max(1, headroom // atomic_write_cost)
   raw_interval = seconds_left / remaining_writes
-  min_interval = 0 if raw_interval <= 20.0 else min(MAX_PACE_COOLDOWN_SEC, int(math.ceil(raw_interval)))
+  min_interval = 0 if raw_interval <= 20.0 else min(cooldown_cap, int(math.ceil(raw_interval)))
   result["remaining_writes"] = remaining_writes
   result["min_write_interval_sec"] = min_interval
 
@@ -908,8 +1058,19 @@ def _sanitize_tracking_fields(state: Dict[str, Any]) -> None:
   except (TypeError, ValueError):
     state["idle_streak"] = 0
   try:
+    step = int(state.get("daemon_poll_step") or 0)
+    state["daemon_poll_step"] = max(0, min(len(DAEMON_STEPPED_POLL_SECS) - 1, step))
+  except (TypeError, ValueError):
+    state["daemon_poll_step"] = 0
+  try:
+    cstep = int(state.get("cloud_poll_step") or 0)
+    state["cloud_poll_step"] = max(0, min(len(CLOUD_STEPPED_POLL_SECS) - 1, cstep))
+  except (TypeError, ValueError):
+    state["cloud_poll_step"] = 0
+  try:
     poll = int(state.get("next_poll_sec") or BASE_POLL_SEC)
-    state["next_poll_sec"] = max(TURBO_POLL_SEC, min(MAX_IDLE_POLL_SEC, poll))
+    max_allowed = max(MAX_IDLE_POLL_SEC, MAX_DAEMON_PHASE_POLL_SEC, MAX_CLOUD_STEPPED_POLL_SEC)
+    state["next_poll_sec"] = max(TURBO_POLL_SEC, min(max_allowed, poll))
   except (TypeError, ValueError):
     state["next_poll_sec"] = BASE_POLL_SEC
 
@@ -971,8 +1132,17 @@ def resolve_quota_limit() -> int:
   """YT_DAILY_QUOTA_LIMIT 이 명시되면 그 값을(상한 10,000), 미설정이면 DEFAULT_DAILY_QUOTA_LIMIT(9,950) 을 반환한다."""
   raw = os.environ.get("YT_DAILY_QUOTA_LIMIT")
   if raw is not None and raw.strip():
-    yt_auth = _import_yt_auth()
-    return min(int(yt_auth.get_quota_limit()), HARD_MAX_DAILY_QUOTA)
+    try:
+      yt_auth = _import_yt_auth()
+      return min(int(yt_auth.get_quota_limit()), HARD_MAX_DAILY_QUOTA)
+    except ImportError:
+      try:
+        value = int(raw.strip())
+      except ValueError:
+        raise ValueError("YT_DAILY_QUOTA_LIMIT 는 양의 정수여야 합니다.") from None
+      if value <= 0:
+        raise ValueError("YT_DAILY_QUOTA_LIMIT 는 1 이상이어야 합니다.")
+      return min(value, HARD_MAX_DAILY_QUOTA)
   return DEFAULT_DAILY_QUOTA_LIMIT
 
 
@@ -992,20 +1162,36 @@ def should_conserve_thumbnail(state: Dict[str, Any], like_count: int, threshold:
   return False
 
 
-def resolve_viral_pace_threshold() -> int:
-  """EP03_VIRAL_PACE_THRESHOLD (기본 9,200) 를 읽는다. 0 이상 정수만 허용하고 10,000 으로 상한을 둔다."""
+def resolve_viral_pace_threshold(default: int = DEFAULT_VIRAL_PACE_THRESHOLD) -> int:
+  """EP03_VIRAL_PACE_THRESHOLD 를 읽는다. 0 이상 정수만 허용하고 10,000 으로 상한을 둔다."""
   raw = os.environ.get("EP03_VIRAL_PACE_THRESHOLD", "").strip()
   if not raw:
-    return DEFAULT_VIRAL_PACE_THRESHOLD
+    return min(max(0, int(default)), HARD_MAX_DAILY_QUOTA)
   try:
     value = int(raw)
   except ValueError:
     value = -1
   if value < 0:
     print(f"[경고] EP03_VIRAL_PACE_THRESHOLD 가 0 이상의 정수가 아니어서 기본값 "
-          f"{DEFAULT_VIRAL_PACE_THRESHOLD:,} 을 사용합니다.")
-    return DEFAULT_VIRAL_PACE_THRESHOLD
+          f"{default:,} 을 사용합니다.")
+    return min(max(0, int(default)), HARD_MAX_DAILY_QUOTA)
   return min(value, HARD_MAX_DAILY_QUOTA)
+
+
+def resolve_max_pace_cooldown_sec(default: int = MAX_PACE_COOLDOWN_SEC) -> int:
+  """EP03_MAX_PACE_COOLDOWN_SEC 를 읽는다. 0 이상 정수만 허용하고 최대 3,600초(1시간)로 상한을 둔다."""
+  raw = os.environ.get("EP03_MAX_PACE_COOLDOWN_SEC", "").strip()
+  if not raw:
+    return min(max(0, int(default)), 3600)
+  try:
+    value = int(raw)
+  except ValueError:
+    value = -1
+  if value < 0:
+    print(f"[경고] EP03_MAX_PACE_COOLDOWN_SEC 가 0 이상의 정수가 아니어서 기본값 "
+          f"{default:,}초를 사용합니다.")
+    return min(max(0, int(default)), 3600)
+  return min(value, 3600)
 
 
 # ---------------------------------------------------------------------------
@@ -1043,16 +1229,20 @@ def _ensure_json(raw: str, label: str) -> None:
 _VERIFIED_SESSION_KEYS: set = set()
 
 
-def _verify_channel_once(yt_auth: Any, service: Any, session_key: str) -> None:
-  """프로세스/토큰당 1회 channels.list(mine=True) 로 더라이어(UCqcM9K8tC2dUofyH7tdXUtA)를 하드 검증한다."""
+def _verify_channel_once(yt_auth: Any, service: Any, session_key: str) -> bool:
+  """프로세스/토큰당 1회 channels.list(mine=True) 로 더라이어(UCqcM9K8tC2dUofyH7tdXUtA)를 하드 검증한다.
+
+  반환값: 이번 호출에서 실제로 channels.list API 를 호출했으면 True, 캐시 히트면 False.
+  """
   if session_key in _VERIFIED_SESSION_KEYS:
-    return
+    return False
   yt_auth.assert_theliar_channel(service, expected_channel_id=EXPECTED_CHANNEL_ID, part="snippet")
   _VERIFIED_SESSION_KEYS.add(session_key)
+  return True
 
 
 @contextmanager
-def youtube_service_context() -> Iterator[Any]:
+def youtube_service_context(state_path: Optional[Path] = None) -> Iterator[Any]:
   """인증된 YouTube 서비스를 제공한다. 클라우드 모드의 임시 시크릿 파일은 finally 에서 반드시 삭제한다."""
   import hashlib
 
@@ -1062,7 +1252,13 @@ def youtube_service_context() -> Iterator[Any]:
     print("[auth] 로컬 모드 (.secrets 토큰, 비대화형)")
     service = yt_auth.get_youtube_service(interactive=False)
     session_key = "local:" + str(yt_auth.get_token_path())
-    _verify_channel_once(yt_auth, service, session_key)
+    try:
+      called = _verify_channel_once(yt_auth, service, session_key)
+    finally:
+      if state_path is not None:
+        st = load_quota_state(state_path)
+        charge_quota(state_path, st, COST_CHANNELS_LIST)
+    del called
     yield service
     return
 
@@ -1087,7 +1283,16 @@ def youtube_service_context() -> Iterator[Any]:
       token_path=token_path,
     )
     session_key = "cloud:" + hashlib.sha256(token_json.encode("utf-8")).hexdigest()[:16]
-    _verify_channel_once(yt_auth, service, session_key)
+    try:
+      called = _verify_channel_once(yt_auth, service, session_key)
+    except Exception:
+      if state_path is not None:
+        st = load_quota_state(state_path)
+        charge_quota(state_path, st, COST_CHANNELS_LIST)
+      raise
+    if state_path is not None and called:
+      st = load_quota_state(state_path)
+      charge_quota(state_path, st, COST_CHANNELS_LIST)
     yield service
   finally:
     # 갱신된 토큰(save_token_atomic)까지 포함해 디렉터리째 삭제
@@ -1107,6 +1312,8 @@ def single_instance_lock(lock_path: Path = LOCK_PATH) -> Iterator[bool]:
   if fcntl is None:  # pragma: no cover
     yield True
     return
+  lock_path = Path(lock_path)
+  lock_path.parent.mkdir(parents=True, exist_ok=True)
   handle = open(str(lock_path), "a+")
   try:
     try:
@@ -1201,6 +1408,9 @@ def sync_video_like_state(
   viral_pace_threshold: Optional[int] = None,
   adaptive_cooldown: bool = False,
   now_epoch: Optional[float] = None,
+  max_pace_cooldown_sec: Optional[int] = None,
+  fixed_schedule_poll: bool = False,
+  cloud_stepped_poll: bool = False,
 ) -> Dict[str, Any]:
   """좋아요 수를 읽어 제목/썸네일을 동기화한다. 결과 요약 dict 를 반환한다.
 
@@ -1227,6 +1437,8 @@ def sync_video_like_state(
     "display_like_count": None,
     "like_delta": 0,
     "idle_streak": 0,
+    "daemon_poll_step": 0,
+    "cloud_poll_step": 0,
     "next_poll_sec": BASE_POLL_SEC,
     "units_used_this_run": 0,
     "writes": 0,
@@ -1304,17 +1516,65 @@ def sync_video_like_state(
     published_at = snippet.get("publishedAt")
     if isinstance(published_at, str) and published_at.strip():
       state["published_at"] = published_at
-  if prev_value is not None and abs(like_delta) >= SURGE_MIN_DELTA:
-    existing_surge = _optional_float(state.get("surge_until_epoch")) or 0.0
-    state["surge_until_epoch"] = max(existing_surge, now + SURGE_DURATION_SEC)
-    result["surge_triggered"] = True
-    print(f"[{ts}] [Velocity-Boost] 좋아요 급변 {like_delta:+d} (|Δ| >= {SURGE_MIN_DELTA}) — "
-          f"다음 주기 {TURBO_POLL_SEC}초 초고속 터보 가동!")
-  new_idle_streak, next_poll_sec = compute_velocity_poll_sec(
-    like_delta,
-    int(state.get("idle_streak") or 0),
-    has_prev=(prev_value is not None),
-  )
+  fixed_prev_step = int(state.get("daemon_poll_step") or 0)
+  cloud_prev_step = int(state.get("cloud_poll_step") or 0)
+  if fixed_schedule_poll:
+    prev_streak = int(state.get("idle_streak") or 0)
+    new_step, new_idle_streak, next_poll_sec = compute_daemon_stepped_poll(
+      like_delta,
+      fixed_prev_step,
+      prev_streak,
+      has_prev=(prev_value is not None),
+    )
+    state["daemon_poll_step"] = new_step
+    result["daemon_poll_step"] = new_step
+    if prev_value is not None and new_step > fixed_prev_step:
+      prev_sec = DAEMON_STEPPED_POLL_SECS[fixed_prev_step]
+      print(
+        f"[{ts}] [계단식 주기] 무변화 {prev_streak + 1}회 확인 → "
+        f"주기 확장: {prev_sec // 60}분({prev_sec}초) → {next_poll_sec // 60}분({next_poll_sec}초)"
+      )
+    elif prev_value is not None and new_step < fixed_prev_step:
+      prev_sec = DAEMON_STEPPED_POLL_SECS[fixed_prev_step]
+      print(
+        f"[{ts}] [계단식 주기] 좋아요 급변 {like_delta:+d} (|Δ| >= {SURGE_MIN_DELTA}) → "
+        f"주기 단축: {prev_sec // 60}분({prev_sec}초) → {next_poll_sec // 60}분({next_poll_sec}초)"
+      )
+  elif cloud_stepped_poll:
+    prev_streak = int(state.get("idle_streak") or 0)
+    new_cstep, new_idle_streak, next_poll_sec = compute_cloud_stepped_poll(
+      like_delta,
+      cloud_prev_step,
+      prev_streak,
+      has_prev=(prev_value is not None),
+      thumb_synced=(prev_video_id == video_id and _get_last_thumb_likes(state) == display_count),
+    )
+    state["cloud_poll_step"] = new_cstep
+    result["cloud_poll_step"] = new_cstep
+    if prev_value is not None and new_cstep > cloud_prev_step:
+      prev_sec = CLOUD_STEPPED_POLL_SECS[cloud_prev_step]
+      print(
+        f"[{ts}] [클라우드 계단식 주기] 무변화 {prev_streak + 1}회 확인 → "
+        f"주기 확장: {prev_sec // 60}분({prev_sec:,}초) → {next_poll_sec // 60}분({next_poll_sec:,}초)"
+      )
+    elif prev_value is not None and new_cstep < cloud_prev_step:
+      prev_sec = CLOUD_STEPPED_POLL_SECS[cloud_prev_step]
+      print(
+        f"[{ts}] [클라우드 계단식 주기] 좋아요 변화 {like_delta:+d} → "
+        f"주기 단축: {prev_sec // 60}분({prev_sec:,}초) → {next_poll_sec // 60}분({next_poll_sec:,}초)"
+      )
+  else:
+    if prev_value is not None and abs(like_delta) >= SURGE_MIN_DELTA:
+      existing_surge = _optional_float(state.get("surge_until_epoch")) or 0.0
+      state["surge_until_epoch"] = max(existing_surge, now + SURGE_DURATION_SEC)
+      result["surge_triggered"] = True
+      print(f"[{ts}] [Velocity-Boost] 좋아요 급변 {like_delta:+d} (|Δ| >= {SURGE_MIN_DELTA}) — "
+            f"다음 주기 {TURBO_POLL_SEC}초 초고속 터보 가동!")
+    new_idle_streak, next_poll_sec = compute_velocity_poll_sec(
+      like_delta,
+      int(state.get("idle_streak") or 0),
+      has_prev=(prev_value is not None),
+    )
   result["idle_streak"] = new_idle_streak
   result["next_poll_sec"] = next_poll_sec
   state.update(
@@ -1370,6 +1630,7 @@ def sync_video_like_state(
     display_count=display_count,
     like_delta=like_delta,
     adaptive_cooldown=adaptive_cooldown,
+    max_cooldown_sec=max_pace_cooldown_sec,
   )
   result["pacing"] = pacing
   if pacing["active"] and (title_needs_update or thumb_eligible):
@@ -1490,6 +1751,27 @@ def sync_video_like_state(
         tmp_jpg.unlink()
       except OSError:
         pass
+
+  if fixed_schedule_poll and result["writes"] > 0 and like_delta == 0:
+    # Self-Healing 쓰기(예: 87→91)로 처음 반영된 직후에는 현재 단계 내 무변화 카운터를 0부터 다시 시작
+    step_keep = max(0, min(len(DAEMON_STEPPED_POLL_SECS) - 1, fixed_prev_step))
+    poll_keep = DAEMON_STEPPED_POLL_SECS[step_keep]
+    state["daemon_poll_step"] = step_keep
+    state["idle_streak"] = 0
+    state["next_poll_sec"] = poll_keep
+    result["daemon_poll_step"] = step_keep
+    result["idle_streak"] = 0
+    result["next_poll_sec"] = poll_keep
+    save_quota_state(state_file, state)
+  elif cloud_stepped_poll and result["writes"] > 0 and like_delta == 0:
+    # 클라우드 Self-Healing 또는 초기 동기화 쓰기 직후에는 15분(Step 0) 주기로 재확인
+    state["cloud_poll_step"] = 0
+    state["idle_streak"] = 0
+    state["next_poll_sec"] = CLOUD_STEPPED_POLL_SECS[0]
+    result["cloud_poll_step"] = 0
+    result["idle_streak"] = 0
+    result["next_poll_sec"] = CLOUD_STEPPED_POLL_SECS[0]
+    save_quota_state(state_file, state)
 
   print(f"[{ts}] [apply] 이번 실행 {result['units_used_this_run']} units, 쓰기 {result['writes']}회 "
         f"(오늘 {state['units_used']}/{limit})")
@@ -1622,18 +1904,22 @@ def _sleep_interruptible(seconds: float, stop_flag: List[bool], sleep_fn: Callab
     remaining -= chunk
 
 
-def _daemon_poll_interval(state: Dict[str, Any], now_epoch: float, base_poll_sec: int) -> int:
-  """Velocity-Boost(20s/30s) + Idle Micro-Backoff(+10s, 상한 240s) 주기를 반환한다.
+def _daemon_poll_interval(
+  state: Dict[str, Any],
+  now_epoch: float,
+  base_poll_sec: int = DEFAULT_DAEMON_FALLBACK_POLL_SEC,
+) -> int:
+  """--daemon 전용 계단식 적응형 주기(3분 → 5분 → 10분 → 15분 → 20분 → 30분)를 반환한다.
 
-  오직 당일 누적 사용량이 DEFAULT_VIRAL_PACE_THRESHOLD(9,200 units) 이상일 때만 최후 쿼터 안전망으로 완충한다.
+  상태 필드의 daemon_poll_step(0..5) 를 기반으로 현재 단계 주기를 반환한다.
   """
-  del base_poll_sec
-  next_sec = int(state.get("next_poll_sec") or BASE_POLL_SEC)
-  next_sec = max(TURBO_POLL_SEC, min(MAX_IDLE_POLL_SEC, next_sec))
-  used = int(state.get("units_used") or 0)
-  if used >= DEFAULT_VIRAL_PACE_THRESHOLD:
-    return max(next_sec, 120)
-  return next_sec
+  del now_epoch, base_poll_sec
+  max_idx = len(DAEMON_STEPPED_POLL_SECS) - 1
+  try:
+    step_idx = int(state.get("daemon_poll_step") or 0)
+  except (TypeError, ValueError):
+    step_idx = 0
+  return DAEMON_STEPPED_POLL_SECS[max(0, min(max_idx, step_idx))]
 
 
 def run_local_daemon(
@@ -1647,6 +1933,7 @@ def run_local_daemon(
   state_path: Path,
   thumb_conserve_threshold: Optional[int] = None,
   viral_pace_threshold: Optional[int] = None,
+  max_pace_cooldown_sec: Optional[int] = None,
   poll_sec: int = DEFAULT_DAEMON_POLL_SEC,
   max_ticks: Optional[int] = None,
   now_fn: Callable[[], float] = time.time,
@@ -1669,7 +1956,11 @@ def run_local_daemon(
     pass  # 비메인 스레드 호출(테스트 등) 허용
 
   ticks = 0
-  print(f"[{_kst_ts(now_fn())}] [daemon] 로컬 상주 감시 시작 (video={video_id}, 기본 읽기 주기={poll_sec}초, apply={apply})", flush=True)
+  print(
+    f"[{_kst_ts(now_fn())}] [daemon] 로컬 상주 감시 시작 (video={video_id}, "
+    f"주기 규칙=계단식 적응형 3분×2회→5분→10분→15분→20분→30분 [|Δ|>=2 시 1단계 단축], apply={apply})",
+    flush=True,
+  )
   try:
     while not stop_flag[0]:
       if max_ticks is not None and ticks >= max_ticks:
@@ -1692,28 +1983,43 @@ def run_local_daemon(
 
       ticks += 1
       tick_status: Optional[str] = None
-      try:
-        with single_instance_lock() as acquired:
-          if not acquired:
-            print("[daemon] 다른 프로세스가 락 보유 중 — 다음 주기로 건너뜁니다.", flush=True)
+      if not quota_allows(state, COST_VIDEOS_LIST, quota_limit):
+        eff_limit = min(int(quota_limit), HARD_MAX_DAILY_QUOTA)
+        print(
+          f"[{_kst_ts(now)}] [쿼터 가드] 오늘 사용량 {state['units_used']}/{eff_limit} units — "
+          f"API 호출(인증 포함) 없이 PT 자정까지 대기합니다.",
+          flush=True,
+        )
+        tick_status = "quota_blocked"
+      else:
+        try:
+          with single_instance_lock() as acquired:
+            if not acquired:
+              print("[daemon] 다른 프로세스가 락 보유 중 — 다음 주기로 건너뜁니다.", flush=True)
+            else:
+              with youtube_factory() as youtube:
+                res = sync_video_like_state(
+                  youtube,
+                  video_id,
+                  apply=apply,
+                  title_only=title_only,
+                  template=template,
+                  quota_limit=quota_limit,
+                  state_path=state_file,
+                  thumb_conserve_threshold=thumb_conserve_threshold,
+                  viral_pace_threshold=viral_pace_threshold,
+                  adaptive_cooldown=True,
+                  now_epoch=now_fn(),
+                  max_pace_cooldown_sec=max_pace_cooldown_sec,
+                  fixed_schedule_poll=True,
+                )
+              tick_status = res.get("status")
+        except Exception as exc:
+          if is_quota_exceeded_http_error(exc):
+            _mark_quota_exhausted(state_file, state, {"status": None})
+            tick_status = "quota_blocked"
           else:
-            with youtube_factory() as youtube:
-              res = sync_video_like_state(
-                youtube,
-                video_id,
-                apply=apply,
-                title_only=title_only,
-                template=template,
-                quota_limit=quota_limit,
-                state_path=state_file,
-                thumb_conserve_threshold=thumb_conserve_threshold,
-                viral_pace_threshold=viral_pace_threshold,
-                adaptive_cooldown=True,
-                now_epoch=now_fn(),
-              )
-            tick_status = res.get("status")
-      except Exception as exc:
-        print(f"[daemon 경고] 일시적 오류 ({type(exc).__name__}, HTTP {_http_status(exc)}) — 다음 주기에 재시도합니다.", flush=True)
+            print(f"[daemon 경고] 일시적 오류 ({type(exc).__name__}, HTTP {_http_status(exc)}) — 다음 주기에 재시도합니다.", flush=True)
 
       sys.stdout.flush()
       if stop_flag[0] or (max_ticks is not None and ticks >= max_ticks):
@@ -1772,10 +2078,27 @@ def build_parser() -> argparse.ArgumentParser:
   loop_group.add_argument("--adaptive", action="store_true",
                           help="적응형 다단계 루프 (Phase 1: 1분 / 2: 3분 / 3: 5분 / 4: 10분, 최대 240초 창)")
   loop_group.add_argument("--daemon", action="store_true",
-                          help="로컬 상주 데몬 (60초 기본 읽기 + 구간/쿼터 적응형 쓰기 쿨다운, 24시간 무제한)")
+                          help="로컬 상주 데몬 (3분→30분 계단식, 24시간 무제한)")
+  loop_group.add_argument("--stepped", action="store_true",
+                          help="클라우드 단발성 최대 6시간(15m→30m→1h→2h→3h→6h) 계단식 적응형 주기")
+  parser.add_argument("--respect-schedule", action="store_true",
+                      help="--stepped 전용: quota_state 의 last_check_epoch + next_poll_sec 미도래 시 API 0 units 스킵")
+  parser.add_argument("--precheck-only", action="store_true",
+                      help="Google SDK/API 호출 없이 스케줄·쿼터 사전 점검만 수행하고 종료 (GITHUB_OUTPUT 지원)")
   parser.add_argument("--poll-sec", type=int, default=DEFAULT_DAEMON_POLL_SEC,
-                      help="--daemon 기본 읽기 주기(초, 기본 60)")
+                      help="--daemon 기본 읽기 주기(초, 기본 180)")
   return parser
+
+
+def _write_github_output(key: str, value: str) -> None:
+  gh_out = os.environ.get("GITHUB_OUTPUT", "").strip()
+  if not gh_out:
+    return
+  try:
+    with open(gh_out, "a", encoding="utf-8") as handle:
+      handle.write(f"{key}={value}\n")
+  except OSError:
+    pass
 
 
 def run_preview(like_count: int, out: Optional[Path]) -> int:
@@ -1794,8 +2117,8 @@ def main(argv: Optional[list] = None) -> int:
   args = parser.parse_args(argv)
 
   if args.preview_jpg is not None:
-    if args.apply or args.dry_run or args.video_id or args.title_only or args.adaptive or args.daemon:
-      parser.error("--preview-jpg 는 오프라인 전용이라 --video-id/--dry-run/--apply/--title-only/--adaptive/--daemon 와 "
+    if args.apply or args.dry_run or args.video_id or args.title_only or args.adaptive or args.daemon or args.stepped or args.precheck_only:
+      parser.error("--preview-jpg 는 오프라인 전용이라 --video-id/--dry-run/--apply/--title-only/--adaptive/--daemon/--stepped 와 "
                    "함께 쓸 수 없습니다.")
     try:
       return run_preview(args.preview_jpg, args.out)
@@ -1807,6 +2130,7 @@ def main(argv: Optional[list] = None) -> int:
   if not video_id:
     if args.skip_if_no_video_id:
       print("[skip] EP03_VIDEO_ID 가 비어 있습니다 (Ep 3 업로드 전). API 호출 없이 종료합니다.")
+      _write_github_output("should_run", "false")
       return 0
     parser.error("--video-id 또는 EP03_VIDEO_ID 가 필요합니다.")
   if not VIDEO_ID_PATTERN.match(video_id):
@@ -1816,9 +2140,33 @@ def main(argv: Optional[list] = None) -> int:
   apply = bool(args.apply)
   adaptive = bool(args.adaptive)
   daemon = bool(args.daemon)
+  stepped = bool(args.stepped)
+  respect_schedule = bool(args.respect_schedule)
+  precheck_only = bool(args.precheck_only)
+
+  if precheck_only:
+    state_path = resolve_quota_state_path()
+    quota_limit = resolve_quota_limit()
+    now = time.time()
+    state = load_quota_state(state_path, now)
+    if respect_schedule:
+      skip, reason = should_skip_stepped_run(state, video_id, now, quota_limit=quota_limit)
+      print(f"[precheck] {reason}")
+      _write_github_output("should_run", "false" if skip else "true")
+      return 0
+    if not quota_allows(state, COST_CHANNELS_LIST + COST_VIDEOS_LIST, quota_limit):
+      eff_limit = min(int(quota_limit), HARD_MAX_DAILY_QUOTA)
+      print(f"[precheck] 당일 Ep03 쿼터 한도 도달 ({state['units_used']}/{eff_limit}) — API 0 units 스킵")
+      _write_github_output("should_run", "false")
+      return 0
+    print("[precheck] 실행 필요 — 진행합니다.")
+    _write_github_output("should_run", "true")
+    return 0
+
   print(f"[ep03] 모드: {'APPLY (실제 반영)' if apply else 'DRY-RUN (쓰기 0회)'}"
         f"{' + title-only' if args.title_only else ''}{' + adaptive' if adaptive else ''}"
-        f"{' + daemon' if daemon else ''} | video={video_id}")
+        f"{' + daemon' if daemon else ''}{' + stepped' if stepped else ''}"
+        f"{' + respect-schedule' if respect_schedule else ''} | video={video_id}")
 
   if daemon:
     try:
@@ -1841,7 +2189,8 @@ def main(argv: Optional[list] = None) -> int:
         quota_limit=quota_limit,
         state_path=state_path,
         thumb_conserve_threshold=resolve_thumb_conserve_threshold(),
-        viral_pace_threshold=resolve_viral_pace_threshold(),
+        viral_pace_threshold=resolve_viral_pace_threshold(DEFAULT_DAEMON_VIRAL_PACE_THRESHOLD),
+        max_pace_cooldown_sec=resolve_max_pace_cooldown_sec(DEFAULT_DAEMON_MAX_PACE_COOLDOWN_SEC),
         poll_sec=max(20, int(args.poll_sec)),
       )
     except (HttpError, GoogleAuthError, RuntimeError, ValueError, OSError) as exc:
@@ -1853,14 +2202,25 @@ def main(argv: Optional[list] = None) -> int:
       print("[lock] 다른 ep03 실행이 진행 중입니다. 충돌을 피하기 위해 이번 실행은 건너뜁니다.")
       return 0
 
-    # Phase 4 사전 점검: 인증/라이브러리 로드 및 API 호출 전에 판단 (건너뛰면 0 units)
+    # 사전 점검: 인증/라이브러리 로드 및 API 호출 전에 판단 (건너뛰면 0 units)
     state_path = resolve_quota_state_path()
+    quota_limit = resolve_quota_limit()
+    now = time.time()
+    pre_state = load_quota_state(state_path, now)
     if adaptive:
-      now = time.time()
-      skip, reason = should_skip_adaptive_run(load_quota_state(state_path, now), video_id, now)
+      skip, reason = should_skip_adaptive_run(pre_state, video_id, now)
       print(f"[adaptive] {reason}")
       if skip:
         return 0
+    if respect_schedule:
+      skip, reason = should_skip_stepped_run(pre_state, video_id, now, quota_limit=quota_limit)
+      print(f"[stepped] {reason}")
+      if skip:
+        return 0
+    if not quota_allows(pre_state, COST_CHANNELS_LIST + COST_VIDEOS_LIST, quota_limit):
+      eff_limit = min(int(quota_limit), HARD_MAX_DAILY_QUOTA)
+      print(f"[쿼터 가드] 오늘 사용량 {pre_state['units_used']}/{eff_limit} units — API 호출 없이 종료합니다.")
+      return 0
 
     try:
       from google.auth.exceptions import GoogleAuthError
@@ -1872,7 +2232,6 @@ def main(argv: Optional[list] = None) -> int:
     try:
       template = get_title_template()
       format_target_title(0, template)  # 템플릿 사전 검증 (API 호출 전)
-      quota_limit = resolve_quota_limit()
       if adaptive:
         result = run_adaptive_loop(
           youtube_service_context,
@@ -1886,7 +2245,7 @@ def main(argv: Optional[list] = None) -> int:
           viral_pace_threshold=resolve_viral_pace_threshold(),
         )
       else:
-        with youtube_service_context() as youtube:
+        with youtube_service_context(state_path=state_path) as youtube:
           result = sync_video_like_state(
             youtube,
             video_id,
@@ -1898,8 +2257,14 @@ def main(argv: Optional[list] = None) -> int:
             preview_out=args.out,
             thumb_conserve_threshold=resolve_thumb_conserve_threshold(),
             viral_pace_threshold=resolve_viral_pace_threshold(),
+            adaptive_cooldown=stepped,
+            max_pace_cooldown_sec=resolve_max_pace_cooldown_sec(),
+            cloud_stepped_poll=stepped,
           )
     except HttpError as exc:
+      if is_quota_exceeded_http_error(exc):
+        _mark_quota_exhausted(state_path, load_quota_state(state_path), {})
+        return 0
       # 응답 본문/헤더에는 민감 정보가 있을 수 있어 상태 코드만 출력
       print(f"[실패] YouTube API 오류 (HTTP {_http_status(exc)}). 응답 본문은 출력하지 않습니다.")
       return 1

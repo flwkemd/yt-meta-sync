@@ -1,15 +1,15 @@
-# 더라이어(@theliarkr) Ep 3 — 실시간 좋아요 수 제목 + C안 쇼츠 하트 UI 썸네일 1:1 동기화
-# - 저장소 Variables: EP03_VIDEO_ID (필수, 비어 있으면 러너 없이 건너뜀), YT_DAILY_QUOTA_LIMIT, EP03_TITLE_TEMPLATE,
-#                     EP03_VIRAL_PACE_THRESHOLD (기본 9200)
-# - 저장소 Secrets  : YT_TOKEN_JSON (필수, 채널 전용 비공개 OAuth 계정 토큰), YT_CLIENT_SECRET_JSON (선택)
-# - 쿼터 상태 파일은 actions/cache 로 실행 간에 이어 붙여 일일 누적 쿼터 가드 및 last_thumb_likes Self-Healing 을 유지한다.
-# - 예약 cron(*/5 * * * *)은 로컬 20s/30s 데몬과 충돌하지 않도록 1회 원자적 백업 점검(--apply)으로 동작하며,
-#   로컬 PC 미가동 시 수동 workflow_dispatch 에서 adaptive=true 로 4분 루프를 선택할 수 있다.
+# 더라이어(@theliarkr) Ep 03 — 실시간 좋아요 수 제목 + C안 쇼츠 하트 UI 썸네일 1:1 클라우드 동기화
+# - 저장소 Variables: EP03_VIDEO_ID (필수), YT_DAILY_QUOTA_LIMIT (기본 3000), EP03_TITLE_TEMPLATE,
+#                     EP03_VIRAL_PACE_THRESHOLD (기본 2000), EP03_MAX_PACE_COOLDOWN_SEC (기본 1800)
+# - 저장소 Secrets  : YT_TOKEN_JSON (필수), YT_CLIENT_SECRET_JSON (선택)
+# - 쿼터 상태 파일(.ep03-state/quota_state.json)은 actions/cache 로 실행 간 유지하며,
+#   무변화 시 15분 → 30분 → 1시간 → 2시간 → 3시간 → 최대 6시간(21,600초)까지 계단식으로 확장한다.
+# - schedule 실행 시에는 pip install 전에 stdlib precheck 를 먼저 수행해 대기 중인 슬롯은 API 0 units 로 즉시 종료한다.
 name: Ep 03 Live Like Title & Thumbnail Sync
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '*/15 * * * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -23,8 +23,8 @@ on:
         description: '썸네일 생략 (제목만 업데이트)'
         type: boolean
         default: false
-      adaptive:
-        description: '적응형 다단계 주기 루프 실행 (false: 1회 단발 / true: 최대 4분 적응형 루프)'
+      respect_schedule:
+        description: '계단식 대기 주기(최대 6시간) 준수 여부 (false: 즉시 강제 점검)'
         type: boolean
         default: false
 
@@ -37,12 +37,9 @@ permissions:
 
 jobs:
   sync:
-    # 예약 실행은 EP03_VIDEO_ID 가 없으면 러너 자체를 띄우지 않는다 (실행 시간 0분).
-    # 수동 실행은 아래 guard 단계에서 건너뜀 사유를 로그로 남긴다.
     if: ${{ vars.EP03_VIDEO_ID != '' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
-    # 적응형 루프 최대 240초 + 설치/캐시 여유
-    timeout-minutes: 7
+    timeout-minutes: 5
     steps:
       - name: Guard — EP03_VIDEO_ID 확인
         id: guard
@@ -50,7 +47,7 @@ jobs:
           EP03_VIDEO_ID: ${{ vars.EP03_VIDEO_ID }}
         run: |
           if [ -z "${EP03_VIDEO_ID}" ]; then
-            echo "::notice::EP03_VIDEO_ID 저장소 변수가 비어 있어 동기화를 건너뜁니다 (Ep 3 업로드 전)."
+            echo "::notice::EP03_VIDEO_ID 저장소 변수가 비어 있어 동기화를 건너뜁니다."
             echo "should_run=false" >> "$GITHUB_OUTPUT"
           else
             echo "should_run=true" >> "$GITHUB_OUTPUT"
@@ -69,8 +66,45 @@ jobs:
           cache: 'pip'
           cache-dependency-path: '**/requirements-yt.txt'
 
-      - name: Install packages
+      - name: Restore quota state
         if: steps.guard.outputs.should_run == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: .ep03-state
+          key: ep03-quota-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ep03-quota-
+
+      - name: Precheck — 6시간 계단식 주기 & 쿼터 (0 API units)
+        id: precheck
+        if: steps.guard.outputs.should_run == 'true'
+        env:
+          EP03_VIDEO_ID: ${{ vars.EP03_VIDEO_ID }}
+          YT_DAILY_QUOTA_LIMIT: ${{ vars.YT_DAILY_QUOTA_LIMIT || '3000' }}
+          EP03_QUOTA_STATE_PATH: ${{ github.workspace }}/.ep03-state/quota_state.json
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_RESPECT: ${{ inputs.respect_schedule }}
+        run: |
+          set -euo pipefail
+          if [ -f "engine/ep03_live_like_bot.py" ]; then
+            BOT_ROOT="."
+          elif [ -f "round-studio/engine/ep03_live_like_bot.py" ]; then
+            BOT_ROOT="round-studio"
+          else
+            echo "::error::engine/ep03_live_like_bot.py 를 찾을 수 없습니다."
+            exit 1
+          fi
+          echo "bot_root=${BOT_ROOT}" >> "$GITHUB_OUTPUT"
+
+          if [ "${EVENT_NAME}" = "schedule" ] || [ "${INPUT_RESPECT:-false}" = "true" ]; then
+            cd "${BOT_ROOT}"
+            python engine/ep03_live_like_bot.py --stepped --respect-schedule --precheck-only --skip-if-no-video-id
+          else
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install packages
+        if: steps.guard.outputs.should_run == 'true' && steps.precheck.outputs.should_run == 'true'
         run: |
           if [ -f "requirements-yt.txt" ]; then
             python -m pip install --disable-pip-version-check --quiet -r requirements-yt.txt
@@ -81,42 +115,31 @@ jobs:
               google-api-python-client==2.198.0 google-auth-oauthlib==1.3.1 google-auth-httplib2==0.3.1 Pillow==11.3.0
           fi
 
-      - name: Restore quota state
-        if: steps.guard.outputs.should_run == 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: .ep03-state
-          key: ep03-quota-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            ep03-quota-
-
       - name: Run ep03 live like bot
-        if: steps.guard.outputs.should_run == 'true'
+        if: steps.guard.outputs.should_run == 'true' && steps.precheck.outputs.should_run == 'true'
         env:
           YT_CLIENT_SECRET_JSON: ${{ secrets.YT_CLIENT_SECRET_JSON }}
           YT_TOKEN_JSON: ${{ secrets.YT_TOKEN_JSON }}
           EP03_VIDEO_ID: ${{ vars.EP03_VIDEO_ID }}
-          YT_DAILY_QUOTA_LIMIT: ${{ vars.YT_DAILY_QUOTA_LIMIT || '9950' }}
+          YT_DAILY_QUOTA_LIMIT: ${{ vars.YT_DAILY_QUOTA_LIMIT || '3000' }}
           EP03_TITLE_TEMPLATE: ${{ vars.EP03_TITLE_TEMPLATE }}
-          EP03_VIRAL_PACE_THRESHOLD: ${{ vars.EP03_VIRAL_PACE_THRESHOLD || '9200' }}
+          EP03_VIRAL_PACE_THRESHOLD: ${{ vars.EP03_VIRAL_PACE_THRESHOLD || '2000' }}
+          EP03_MAX_PACE_COOLDOWN_SEC: ${{ vars.EP03_MAX_PACE_COOLDOWN_SEC || '1800' }}
           EP03_QUOTA_STATE_PATH: ${{ github.workspace }}/.ep03-state/quota_state.json
           EVENT_NAME: ${{ github.event_name }}
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_TITLE_ONLY: ${{ inputs.title_only }}
-          INPUT_ADAPTIVE: ${{ inputs.adaptive }}
+          INPUT_RESPECT: ${{ inputs.respect_schedule }}
         run: |
           set -euo pipefail
-
-          # 시크릿 존재 여부만 확인 (값은 절대 출력하지 않음)
           if [ -z "${YT_TOKEN_JSON:-}" ]; then
-            echo "::warning::YT_TOKEN_JSON 시크릿이 설정되지 않았습니다. 저장소 Secrets 에 토큰 JSON 을 등록하세요."
+            echo "::warning::YT_TOKEN_JSON 시크릿이 설정되지 않았습니다."
             exit 1
           fi
 
-          FLAGS=()
+          FLAGS=(--stepped --skip-if-no-video-id)
           if [ "${EVENT_NAME}" = "schedule" ]; then
-            # 예약 백업 실행: 로컬 데몬 간섭 방지를 위해 단일 원자적 점검(--apply)
-            FLAGS+=(--apply)
+            FLAGS+=(--apply --respect-schedule)
           else
             if [ "${INPUT_MODE:-}" = "apply" ]; then
               FLAGS+=(--apply)
@@ -126,26 +149,16 @@ jobs:
             if [ "${INPUT_TITLE_ONLY:-}" = "true" ]; then
               FLAGS+=(--title-only)
             fi
-            if [ "${INPUT_ADAPTIVE:-}" = "true" ]; then
-              FLAGS+=(--adaptive)
+            if [ "${INPUT_RESPECT:-false}" = "true" ]; then
+              FLAGS+=(--respect-schedule)
             fi
           fi
 
-          # round-studio/ 가 저장소 루트이거나 상위 저장소의 하위 폴더인 경우 모두 지원
-          if [ -f "engine/ep03_live_like_bot.py" ]; then
-            BOT_ROOT="."
-          elif [ -f "round-studio/engine/ep03_live_like_bot.py" ]; then
-            BOT_ROOT="round-studio"
-          else
-            echo "::error::engine/ep03_live_like_bot.py 를 찾을 수 없습니다."
-            exit 1
-          fi
-
-          cd "${BOT_ROOT}"
-          python engine/ep03_live_like_bot.py "${FLAGS[@]}" --skip-if-no-video-id
+          cd "${{ steps.precheck.outputs.bot_root }}"
+          python engine/ep03_live_like_bot.py "${FLAGS[@]}"
 
       - name: Save quota state
-        if: always() && steps.guard.outputs.should_run == 'true'
+        if: always() && steps.guard.outputs.should_run == 'true' && steps.precheck.outputs.should_run == 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:

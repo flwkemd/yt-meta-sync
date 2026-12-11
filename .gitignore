@@ -2,6 +2,7 @@
 .env
 .env.*
 .ep03-state/
+.ep08-state/
 __pycache__/
 *.pyc
 .DS_Store
